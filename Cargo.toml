@@ -1,0 +1,62 @@
+[package]
+name = "pk-agent"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
+description = "Zero-Exposure Blind Secrets CLI and MCP Server for Password Keeper (pk)"
+
+[[bin]]
+name = "pk"
+path = "src/main.rs"
+
+[dependencies]
+aho-corasick = "1.1"
+async-trait = "0.1"
+base64 = "0.22"
+brotli = { version = "8.0", default-features = false, features = ["std"] }
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = "3.0.0"
+flate2 = "1.1"
+futures-util = "0.3"
+getrandom = "0.4"
+hex = "0.4"
+http = "1"
+ipnet = "2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+schemars = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "io-std", "net", "process", "sync", "time", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+zeroize = { version = "1.9", features = ["derive"] }
+
+[dev-dependencies]
+axum = "0.8"
+http-body-util = "0.1"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
