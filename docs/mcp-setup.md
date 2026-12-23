@@ -1,18 +1,18 @@
-# MCP Host Setup Guide (`pk-agent`)
+# MCP Host Setup Guide (`oriel-agent`)
 
-`pk` exposes a lean, static Rust MCP server over `stdio` (`pk mcp --transport stdio`) providing strictly the six Zero-Exposure Blind Secret tools (`list_secret_handles`, `get_secret_metadata`, `generate_and_store_secret`, `blind_http_request`, `blind_exec`, `browser_fill_credential`).
+`oriel` exposes a lean, static Rust MCP server over `stdio` (`oriel mcp --transport stdio`) providing strictly the six Zero-Exposure Blind Secret tools (`list_secret_handles`, `get_secret_metadata`, `generate_and_store_secret`, `blind_http_request`, `blind_exec`, `browser_fill_credential`).
 
 ---
 
 ## 1. Claude Desktop (`claude_desktop_config.json`)
 
-Add `password-keeper` under `mcpServers`:
+Add `oriel` under `mcpServers`:
 
 ```json
 {
   "mcpServers": {
-    "password-keeper": {
-      "command": "/usr/local/bin/pk",
+    "oriel": {
+      "command": "/usr/local/bin/oriel",
       "args": [
         "mcp",
         "--transport",
@@ -32,8 +32,8 @@ Add `password-keeper` under `mcpServers`:
 ```json
 {
   "mcpServers": {
-    "password-keeper": {
-      "command": "pk",
+    "oriel": {
+      "command": "oriel",
       "args": [
         "mcp",
         "--transport",
@@ -53,23 +53,23 @@ Add `password-keeper` under `mcpServers`:
 Configure a `stdio` server invoking:
 
 ```bash
-pk mcp --transport stdio --principal <AGENT_PRINCIPAL_UUID>
+oriel mcp --transport stdio --principal <AGENT_PRINCIPAL_UUID>
 ```
 
 Inspect the exact exported JSON Schemas at any time without connecting a vault:
 
 ```bash
-pk tools
+oriel tools
 ```
 
 ---
 
-## 4. Developer CLI (`pk run`)
+## 4. Developer CLI (`oriel run`)
 
 Inject bound secrets strictly into an allowlisted binary without printing plaintext to the terminal or shell history:
 
 ```bash
-pk run \
+oriel run \
   --env PGPASSWORD=pk_ref:staging_db_01:password \
   -- psql -h db.staging.internal -U app -c "SELECT 1;"
 ```

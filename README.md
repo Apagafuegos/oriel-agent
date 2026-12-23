@@ -1,6 +1,6 @@
-# `pk-agent` — Password Keeper Zero-Exposure Blind Secrets CLI & MCP Server
+# `oriel-agent` — Oriel Zero-Exposure Blind Secrets CLI & MCP Server
 
-Standalone Rust CLI (`pk`) and Model Context Protocol (MCP) server implementing Password Keeper's **Zero-Exposure ("Hidden-but-Usable") Blind Secret Architecture**.
+Standalone Rust CLI (`oriel`) and Model Context Protocol (MCP) server implementing Oriel's **Zero-Exposure ("Hidden-but-Usable") Blind Secret Architecture**.
 
 ## Core Security Guarantees
 

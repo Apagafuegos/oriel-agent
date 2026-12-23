@@ -170,7 +170,7 @@ pub struct BlindGenerateResult {
     pub ssh_fingerprint_sha256: Option<String>,
 }
 
-/// Trusted vault boundary interface (backed by `pk-desktop` Noise-XX IPC or `pk-vaultd`).
+/// Trusted vault boundary interface (backed by `oriel-desktop` Noise-XX IPC or `oriel-vaultd`).
 #[async_trait::async_trait]
 pub trait VaultBackend: Send + Sync {
     async fn list_handles(
@@ -224,7 +224,7 @@ impl InMemoryVaultBackend {
         }
     }
 
-    /// Seed an entry with explicit secret fields (used by tests and `pk-vaultd` loader).
+    /// Seed an entry with explicit secret fields (used by tests and `oriel-vaultd` loader).
     pub fn insert_item(
         &self,
         mut metadata: SecretMetadata,

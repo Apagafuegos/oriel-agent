@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use pk_agent::{
+use oriel_agent::{
     blind_exec::{BlindExecError, BlindExecRequest, BlindExecRunner},
     browser_fill::{
         BrowserFillDispatcher, BrowserFillError, BrowserFillRequest, BrowserFillResponse,

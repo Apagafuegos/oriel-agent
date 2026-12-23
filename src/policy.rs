@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::handles::{PkRef, SecretMetadata, domain_matches};
 
-/// Domain prefix matching `pk-server` `/api/v1/agents/audit` hash-chain convention.
+/// Domain prefix matching `oriel-server` `/api/v1/agents/audit` hash-chain convention.
 pub const AUDIT_HASH_DOMAIN: &[u8] = b"pk-agent-audit-v1";
 
 /// Genesis previous hash for a user's audit chain.
@@ -161,7 +161,7 @@ pub struct ApprovalRequest {
     pub target: String,
 }
 
-/// Pluggable HITL approval broker (implemented by `pk-desktop` IPC in production).
+/// Pluggable HITL approval broker (implemented by `oriel-desktop` IPC in production).
 #[async_trait::async_trait]
 pub trait ApprovalBroker: Send + Sync {
     async fn request_approval(&self, req: &ApprovalRequest) -> bool;
@@ -189,7 +189,7 @@ impl ApprovalBroker for AlwaysDenyBroker {
     }
 }
 
-/// Tamper-evident metadata-only audit event matching `pk-server`'s `/api/v1/agents/audit` schema.
+/// Tamper-evident metadata-only audit event matching `oriel-server`'s `/api/v1/agents/audit` schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditEntry {

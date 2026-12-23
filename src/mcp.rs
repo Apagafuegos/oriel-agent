@@ -125,7 +125,7 @@ impl BlindSecretsMcpServer {
                 },
                 {
                     "name": "browser_fill_credential",
-                    "description": "Trigger an origin-verified blind browser autofill via pk-desktop and pk-extension without returning any secret bytes.",
+                    "description": "Trigger an origin-verified blind browser autofill via oriel-desktop and oriel-extension without returning any secret bytes.",
                     "inputSchema": schema_for!(BrowserFillRequest),
                 },
             ]
@@ -174,7 +174,7 @@ impl BlindSecretsMcpServer {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "pk-agent",
+                        "name": "oriel-agent",
                         "version": env!("CARGO_PKG_VERSION"),
                     }
                 })),

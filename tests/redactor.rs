@@ -10,7 +10,7 @@ use flate2::{
     Compression,
     write::{DeflateEncoder, GzEncoder},
 };
-use pk_agent::redactor::{
+use oriel_agent::redactor::{
     MAX_DECOMPRESSED_BYTES, MultiEncodingRedactor, REDACTION_PLACEHOLDER, RedactorError,
     decompress_with_limit, ensure_scannable_content_type,
 };
