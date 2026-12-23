@@ -1,4 +1,4 @@
-//! Password Keeper (`pk-agent`) — Zero-Exposure Blind Secrets CLI & MCP Server.
+//! Oriel (`oriel-agent`) — Zero-Exposure Blind Secrets CLI & MCP Server.
 
 pub mod blind_exec;
 pub mod blind_http;

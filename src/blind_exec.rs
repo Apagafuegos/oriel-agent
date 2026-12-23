@@ -1,4 +1,4 @@
-//! Allowlisted Blind Subprocess Runner (`pk run` & MCP `blind_exec`, Task 4.1 `[MASTER-ONLY]`).
+//! Allowlisted Blind Subprocess Runner (`oriel run` & MCP `blind_exec`, Task 4.1 `[MASTER-ONLY]`).
 //!
 //! Security invariants:
 //! 1. Hardcoded deny-list of general-purpose shells and interpreters (`sh`, `bash`,
@@ -229,7 +229,7 @@ struct SealedTempFile {
 
 impl SealedTempFile {
     fn create(data: &[u8]) -> Result<Self, BlindExecError> {
-        let path = std::env::temp_dir().join(format!("pk-secret-{}.tmp", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("oriel-secret-{}.tmp", uuid::Uuid::new_v4()));
         #[cfg(unix)]
         {
             use std::{io::Write, os::unix::fs::OpenOptionsExt};

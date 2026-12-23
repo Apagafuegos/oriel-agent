@@ -21,7 +21,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::{Compression, write::GzEncoder};
-use pk_agent::{
+use oriel_agent::{
     blind_http::{
         AuthBinding, BlindHttpError, BlindHttpProxy, BlindHttpRequest, TestTransportOverride,
     },

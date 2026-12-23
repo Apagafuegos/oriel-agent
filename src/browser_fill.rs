@@ -72,7 +72,7 @@ pub struct BrowserFillResponse {
     pub exposure: String,
 }
 
-/// Pluggable dispatcher to `pk-desktop` -> `pk-nm-host` -> `pk-extension` (`agent/fill`).
+/// Pluggable dispatcher to `oriel-desktop` -> `oriel-nm-host` -> `oriel-extension` (`agent/fill`).
 #[async_trait::async_trait]
 pub trait BrowserFillDispatcher: Send + Sync {
     async fn dispatch_fill(
@@ -92,13 +92,13 @@ impl BrowserFillDispatcher for UnconnectedBrowserBridge {
         _req: &BrowserFillRequest,
     ) -> Result<BrowserFillResponse, BrowserFillError> {
         Err(BrowserFillError::Bridge(
-            "pk-desktop browser bridge is not connected".to_owned(),
+            "oriel-desktop browser bridge is not connected".to_owned(),
         ))
     }
 }
 
 /// Authorized Blind Browser Fill service enforcing origin & grant invariants
-/// before dispatching to `pk-desktop` -> `pk-extension`.
+/// before dispatching to `oriel-desktop` -> `oriel-extension`.
 #[derive(Clone)]
 pub struct BrowserFillService {
     vault: Arc<dyn VaultBackend>,

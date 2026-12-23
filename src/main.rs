@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, process::ExitCode, sync::Arc};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use pk_agent::{
+use oriel_agent::{
     blind_exec::{BlindExecRequest, BlindExecRunner},
     browser_fill::UnconnectedBrowserBridge,
     handles::{InMemoryVaultBackend, VaultBackend},
@@ -15,9 +15,9 @@ use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "pk",
+    name = "oriel",
     version,
-    about = "Password Keeper (pk) Zero-Exposure Blind Secrets CLI and MCP Server"
+    about = "Oriel (oriel) Zero-Exposure Blind Secrets CLI and MCP Server"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -100,7 +100,7 @@ async fn main() -> ExitCode {
         Commands::Run { .. } | Commands::Handles { .. } | Commands::Tools => Uuid::new_v4(),
     };
 
-    // Fail-closed default grant when no pk-desktop IPC session is attached.
+    // Fail-closed default grant when no oriel-desktop IPC session is attached.
     let now_ms = chrono::Utc::now().timestamp_millis();
     let grant = AgentGrant {
         grant_id: Uuid::new_v4(),
@@ -208,7 +208,7 @@ async fn main() -> ExitCode {
                     ExitCode::from(u8::try_from(resp.exit_code.clamp(0, 255)).unwrap_or(1))
                 }
                 Err(err) => {
-                    eprintln!("pk run rejected: {err}");
+                    eprintln!("oriel run rejected: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -218,7 +218,7 @@ async fn main() -> ExitCode {
             ..
         } => {
             if let Err(err) = server.serve_stdio().await {
-                eprintln!("pk mcp stdio error: {err}");
+                eprintln!("oriel mcp stdio error: {err}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS

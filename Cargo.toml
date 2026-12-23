@@ -1,13 +1,13 @@
 [package]
-name = "pk-agent"
+name = "oriel-agent"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
 publish = false
-description = "Zero-Exposure Blind Secrets CLI and MCP Server for Password Keeper (pk)"
+description = "Zero-Exposure Blind Secrets CLI and MCP Server for Oriel (oriel)"
 
 [[bin]]
-name = "pk"
+name = "oriel"
 path = "src/main.rs"
 
 [dependencies]
