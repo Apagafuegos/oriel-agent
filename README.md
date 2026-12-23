@@ -21,3 +21,7 @@ cargo test --all-targets
 cargo run -- --help
 cargo run -- tools
 ```
+
+## License
+
+[MIT](LICENSE). Parts by others keep their own licenses.
