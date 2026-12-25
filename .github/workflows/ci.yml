@@ -2,16 +2,25 @@ name: CI
 
 on:
   push:
-    branches: [main, "p7/**"]
+    branches: [main]
   pull_request:
     branches: [main]
+
+# A newer push to a pull request replaces the run of the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # Only a debugger needs it, and without it everything builds and restores faster.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 permissions:
   contents: read
 
 jobs:
-  check-and-test:
-    name: Format, Clippy & Test
+  check:
+    name: Format & Clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +32,23 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
       - name: Run test suite
         run: cargo test --all-targets
+
+  release-binary:
+    name: Release binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
       - name: Verify release binary CLI
         run: cargo build --release && ./target/release/oriel --help
