@@ -1,0 +1,41 @@
+[Unit]
+Description=Oriel local secret broker (agent blind-secrets holder)
+Documentation=https://github.com/oriel/oriel-agent/blob/main/docs/broker/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=oriel-vault
+Group=oriel-vault
+RuntimeDirectory=oriel
+RuntimeDirectoryMode=0750
+StateDirectory=oriel-broker
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/oriel-broker --socket /run/oriel/broker.sock
+Restart=on-failure
+RestartSec=2
+UMask=0077
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

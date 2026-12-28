@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.oriel.broker</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/oriel-broker</string>
+    <string>--socket</string>
+    <string>/var/run/oriel/broker.sock</string>
+  </array>
+
+  <key>UserName</key>
+  <string>_oriel</string>
+  <key>GroupName</key>
+  <string>_oriel</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>StandardOutPath</key>
+  <string>/var/log/oriel/broker.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/oriel/broker.err.log</string>
+</dict>
+</plist>
