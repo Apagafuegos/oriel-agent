@@ -7,6 +7,7 @@ pub mod doctor;
 pub mod errors;
 pub mod handles;
 pub mod mcp;
+pub mod mcp_v2;
 pub mod policy;
 pub mod project;
 pub mod proxy;
