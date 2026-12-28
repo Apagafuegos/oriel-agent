@@ -559,9 +559,34 @@ async fn run_command_with_holder(
         .env("CURL_CA_BUNDLE", &ca_path)
         .env("GIT_SSL_CAINFO", &ca_path);
 
+    let mut handle_extra_envs: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    if let Some(cfg) = &project_cfg
+        && !cfg.logins.is_empty()
+        && let Ok(found) = holder.find(String::new()).await
+    {
+        for want_login in &cfg.logins {
+            if let Some(matched) = found
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(&want_login.name))
+                && !want_login.env_vars.is_empty()
+            {
+                handle_extra_envs.insert(
+                    matched.handle.as_str().to_owned(),
+                    want_login.env_vars.clone(),
+                );
+            }
+        }
+    }
+
     for grant in &grants {
         for var in &grant.env_vars {
             cmd.env(var, &grant.placeholder);
+        }
+        if let Some(extra) = handle_extra_envs.get(grant.handle.as_str()) {
+            for var in extra {
+                cmd.env(var, &grant.placeholder);
+            }
         }
         if !grant.base_url_env_vars.is_empty()
             && let Some(first_host) = grant.hosts.first()

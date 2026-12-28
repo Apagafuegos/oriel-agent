@@ -231,8 +231,10 @@ struct PendingHttpStream {
     done: Option<HttpDoneTx>,
 }
 
+type OutboundFrame = (Vec<u8>, Option<oneshot::Sender<()>>);
+
 struct ActiveSession {
-    send_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    send_tx: tokio::sync::mpsc::Sender<OutboundFrame>,
     pending_control: ControlWaiters,
     pending_streams: Arc<Mutex<HashMap<u32, PendingHttpStream>>>,
     next_id: AtomicU64,
@@ -302,14 +304,14 @@ impl RelayHolderClient {
     ) -> Self {
         let (mut ws_sink, mut ws_stream) = ws.split();
         let transport = Arc::new(Mutex::new(transport));
-        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<OutboundFrame>(64);
         let pending_control: ControlWaiters = Arc::new(Mutex::new(HashMap::new()));
         let pending_streams: Arc<Mutex<HashMap<u32, PendingHttpStream>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         let write_transport = Arc::clone(&transport);
         tokio::spawn(async move {
-            while let Some(plaintext) = send_rx.recv().await {
+            while let Some((plaintext, flushed)) = send_rx.recv().await {
                 let sealed = {
                     let mut guard = write_transport.lock().await;
                     guard.seal(&plaintext)
@@ -319,6 +321,10 @@ impl RelayHolderClient {
                 };
                 if ws_sink.send(Message::Binary(ct.into())).await.is_err() {
                     break;
+                }
+                if let Some(ack) = flushed {
+                    let _ = ws_sink.flush().await;
+                    let _ = ack.send(());
                 }
             }
         });
@@ -429,7 +435,7 @@ impl RelayHolderClient {
         let encoded = encode_to_holder(msg)?;
         let (tx, rx) = oneshot::channel();
         self.session.pending_control.lock().await.insert(id, tx);
-        if self.session.send_tx.send(encoded).await.is_err() {
+        if self.session.send_tx.send((encoded, None)).await.is_err() {
             self.session.pending_control.lock().await.remove(&id);
             return Err(RelayClientError::Closed);
         }
@@ -490,11 +496,14 @@ impl RelayHolderClient {
     pub async fn end_run(&self, run: RunId) -> Result<(), RelayClientError> {
         let id = self.session.next_id.fetch_add(1, Ordering::Relaxed);
         let encoded = encode_to_holder(&ToHolder::End { id, run })?;
+        let (ack_tx, ack_rx) = oneshot::channel();
         self.session
             .send_tx
-            .send(encoded)
+            .send((encoded, Some(ack_tx)))
             .await
-            .map_err(|_| RelayClientError::Closed)
+            .map_err(|_| RelayClientError::Closed)?;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ack_rx).await;
+        Ok(())
     }
 }
 
@@ -527,7 +536,7 @@ impl HolderClient for RelayHolderClient {
                     detail: "failed to encode request head".to_owned(),
                 }
             })?;
-        if self.session.send_tx.send(head_bytes).await.is_err() {
+        if self.session.send_tx.send((head_bytes, None)).await.is_err() {
             self.session.pending_streams.lock().await.remove(&stream);
             return Err(Refusal::HolderStopped);
         }
@@ -544,7 +553,13 @@ impl HolderClient for RelayHolderClient {
                 .map_err(|_| Refusal::ProtocolViolation {
                     detail: "failed to encode request body".to_owned(),
                 })?;
-                if self.session.send_tx.send(chunk_bytes).await.is_err() {
+                if self
+                    .session
+                    .send_tx
+                    .send((chunk_bytes, None))
+                    .await
+                    .is_err()
+                {
                     self.session.pending_streams.lock().await.remove(&stream);
                     return Err(Refusal::HolderStopped);
                 }
