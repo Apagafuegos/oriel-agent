@@ -14,7 +14,8 @@ use oriel_agent::{
     project::{PROJECT_FILE_NAME, ProjectConfig, ProjectLogin},
     proxy::{HolderClient, LocalBaseUrlProxy, RunProxy},
     relay_client::{
-        AgentPairingState, RelayHolderClient, fetch_relay_ticket, http_to_ws_origin, pair_over_ws,
+        AgentPairingState, RelayHolderClient, bootstrap_pairing_ticket, fetch_relay_ticket,
+        fetch_relay_ticket_from_state, http_to_ws_origin, pair_over_ws,
     },
 };
 use oriel_agent_proto::{RunId, Want};
@@ -221,9 +222,17 @@ async fn main() -> ExitCode {
                 resolved_ticket.as_deref(),
             ) {
                 (Some(srv_url), Some(pair_code), Some(tok)) => {
+                    let boot = match bootstrap_pairing_ticket(srv_url, tok).await {
+                        Ok(b) => b,
+                        Err(err) => {
+                            eprintln!("pairing bootstrap failed: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
                     let ws_base = http_to_ws_origin(srv_url);
                     let ws_url = format!(
-                        "{ws_base}/api/v1/relay/pair/ws?ticket={tok}&code={pair_code}&role=agent"
+                        "{ws_base}/api/v1/relay/pair/ws?ticket={}&code={pair_code}&role=agent",
+                        boot.ws_ticket
                     );
                     match pair_over_ws(&ws_url, &identity, |words| {
                         println!("Compare these 5 words on your Oriel holder:");
@@ -232,14 +241,21 @@ async fn main() -> ExitCode {
                     .await
                     {
                         Ok(peer) => {
+                            let has_relay_token = boot.relay_token.is_some();
                             if let Err(err) = state
-                                .add_holder(label.clone(), &peer)
+                                .add_holder_with_token(label.clone(), &peer, boot.relay_token)
                                 .and_then(|()| state.save(&state_path))
                             {
                                 eprintln!("failed to persist paired holder: {err}");
                                 return ExitCode::FAILURE;
                             }
-                            println!("Paired with `{label}`.");
+                            if has_relay_token {
+                                println!(
+                                    "Paired with `{label}` (relay token saved; `oriel run` requires no env vars)."
+                                );
+                            } else {
+                                println!("Paired with `{label}`.");
+                            }
                             ExitCode::SUCCESS
                         }
                         Err(err) => {
@@ -270,6 +286,12 @@ async fn main() -> ExitCode {
                     state.paired_holders.len(),
                     state.server_url.as_deref().unwrap_or("not set")
                 );
+                let relay_auth = if state.relay_tokens().is_empty() {
+                    "manual (set ORIEL_ACCESS_TOKEN or re-run `oriel link`)"
+                } else {
+                    "ready (automatic relay-only token)"
+                };
+                println!("Relay auth: {relay_auth}");
             } else {
                 println!("Paired holders: 0 (run `oriel link`)");
             }
@@ -420,7 +442,7 @@ async fn run_command_with_holder(
                     Some(t) => Some(t),
                     None => match std::env::var("ORIEL_ACCESS_TOKEN").ok() {
                         Some(tok) => fetch_relay_ticket(srv_url, &tok).await.ok(),
-                        None => None,
+                        None => fetch_relay_ticket_from_state(&st).await,
                     },
                 };
                 ticket.map(|t| {

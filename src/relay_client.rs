@@ -62,6 +62,11 @@ pub enum RelayClientError {
 pub struct PairedHolder {
     pub label: String,
     pub public_bytes_b64: String,
+    /// Optional domain-separated relay-only token (`v4.pkrelay`) minted during
+    /// `oriel link` so `oriel run` can obtain `role=agent` relay tickets with
+    /// zero env vars and zero access to vault/sync/account endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<String>,
 }
 
 impl PairedHolder {
@@ -146,18 +151,43 @@ impl AgentPairingState {
         label: String,
         peer: &PeerIdentityPublic,
     ) -> Result<(), RelayClientError> {
+        self.add_holder_with_token(label, peer, None)
+    }
+
+    pub fn add_holder_with_token(
+        &mut self,
+        label: String,
+        peer: &PeerIdentityPublic,
+        relay_token: Option<String>,
+    ) -> Result<(), RelayClientError> {
         let b64 = STANDARD.encode(peer.to_bytes()?);
-        if !self
+        if let Some(existing) = self
             .paired_holders
-            .iter()
-            .any(|h| h.public_bytes_b64 == b64)
+            .iter_mut()
+            .find(|h| h.public_bytes_b64 == b64)
         {
+            existing.label = label;
+            if relay_token.is_some() {
+                existing.relay_token = relay_token;
+            }
+        } else {
             self.paired_holders.push(PairedHolder {
                 label,
                 public_bytes_b64: b64,
+                relay_token,
             });
         }
         Ok(())
+    }
+
+    /// Return all stored relay-only agent tokens across paired holders (newest first).
+    #[must_use]
+    pub fn relay_tokens(&self) -> Vec<&str> {
+        self.paired_holders
+            .iter()
+            .rev()
+            .filter_map(|h| h.relay_token.as_deref())
+            .collect()
     }
 }
 
@@ -174,11 +204,74 @@ pub fn http_to_ws_origin(server: &str) -> String {
     }
 }
 
+/// Result of exchanging a short-lived pairing ticket via `POST /api/v1/relay/pair-bootstrap`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairBootstrapResult {
+    pub ws_ticket: String,
+    pub relay_token: Option<String>,
+}
+
+/// Exchange a short-lived pairing ticket from `oriel link` for a fresh single-use
+/// pairing WebSocket ticket plus an optional domain-separated relay-only agent token
+/// (`v4.pkrelay`).
+///
+/// Gracefully falls back to using `ticket` directly when talking to an older
+/// `oriel-server` that returns `404 Not Found` for `/api/v1/relay/pair-bootstrap`.
+pub async fn bootstrap_pairing_ticket(
+    server_url: &str,
+    ticket: &str,
+) -> Result<PairBootstrapResult, RelayClientError> {
+    #[derive(Serialize)]
+    struct BootReq<'a> {
+        ticket: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct BootResp {
+        ws_ticket: String,
+        relay_token: Option<String>,
+    }
+
+    let url = format!(
+        "{}/api/v1/relay/pair-bootstrap",
+        server_url.trim().trim_end_matches('/')
+    );
+    let body = serde_json::to_vec(&BootReq { ticket })?;
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| RelayClientError::Ws(e.to_string()))?;
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(PairBootstrapResult {
+            ws_ticket: ticket.to_owned(),
+            relay_token: None,
+        });
+    }
+    if !resp.status().is_success() {
+        return Err(RelayClientError::Ws(format!(
+            "relay pair-bootstrap returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| RelayClientError::Ws(e.to_string()))?;
+    let parsed: BootResp = serde_json::from_slice(&raw)?;
+    Ok(PairBootstrapResult {
+        ws_ticket: parsed.ws_ticket,
+        relay_token: parsed.relay_token,
+    })
+}
+
 /// Request a fresh single-use relay ticket from `POST <server_url>/api/v1/relay/ticket`
-/// using an account access token.
+/// using either an account access token or a relay-only agent token (`v4.pkrelay`).
 pub async fn fetch_relay_ticket(
     server_url: &str,
-    access_token: &str,
+    bearer_token: &str,
 ) -> Result<String, RelayClientError> {
     #[derive(Deserialize)]
     struct TicketResp {
@@ -190,7 +283,7 @@ pub async fn fetch_relay_ticket(
     );
     let resp = reqwest::Client::new()
         .post(&url)
-        .bearer_auth(access_token)
+        .bearer_auth(bearer_token)
         .send()
         .await
         .map_err(|e| RelayClientError::Ws(e.to_string()))?;
@@ -206,6 +299,18 @@ pub async fn fetch_relay_ticket(
         .map_err(|e| RelayClientError::Ws(e.to_string()))?;
     let body: TicketResp = serde_json::from_slice(&raw)?;
     Ok(body.ticket)
+}
+
+/// Obtain a single-use `role=agent` relay ticket using the first working relay token
+/// stored in `state` (trying newest paired holders first).
+pub async fn fetch_relay_ticket_from_state(state: &AgentPairingState) -> Option<String> {
+    let srv_url = state.server_url.as_deref()?;
+    for tok in state.relay_tokens() {
+        if let Ok(ticket) = fetch_relay_ticket(srv_url, tok).await {
+            return Some(ticket);
+        }
+    }
+    None
 }
 
 /// Pair this agent with a holder over a WebSocket rendezvous URL
@@ -614,5 +719,96 @@ impl HolderClient for RelayHolderClient {
         }
 
         rx.await.unwrap_or(Err(Refusal::HolderStopped))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_http_once(response: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn bootstrap_pairing_ticket_parses_relay_token_and_falls_back_on_404() {
+        let ok_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 62\r\nConnection: close\r\n\r\n{\"ws_ticket\":\"fresh-ws\",\"relay_token\":\"v4.pkrelay.abc.def\"}   ";
+        let ok_base = spawn_http_once(ok_resp).await;
+        let boot = bootstrap_pairing_ticket(&ok_base, "orig-ticket")
+            .await
+            .unwrap();
+        assert_eq!(boot.ws_ticket, "fresh-ws");
+        assert_eq!(boot.relay_token.as_deref(), Some("v4.pkrelay.abc.def"));
+
+        let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let old_base = spawn_http_once(not_found).await;
+        let fallback = bootstrap_pairing_ticket(&old_base, "orig-ticket")
+            .await
+            .unwrap();
+        assert_eq!(fallback.ws_ticket, "orig-ticket");
+        assert_eq!(fallback.relay_token, None);
+    }
+
+    #[tokio::test]
+    async fn fetch_relay_ticket_from_state_falls_back_to_second_holder_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("Bearer v4.pkrelay.good") {
+                    let body = r#"{"ticket":"agent-ws-ticket","expires_in_secs":30}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let mut state = AgentPairingState::generate(Some(format!("http://{addr}"))).unwrap();
+        let phone = BridgeIdentity::generate().unwrap();
+        let desktop = BridgeIdentity::generate().unwrap();
+        state
+            .add_holder_with_token(
+                "Phone".to_owned(),
+                &phone.public(),
+                Some("v4.pkrelay.good".to_owned()),
+            )
+            .unwrap();
+        state
+            .add_holder_with_token(
+                "Desktop".to_owned(),
+                &desktop.public(),
+                Some("v4.pkrelay.revoked".to_owned()),
+            )
+            .unwrap();
+
+        let ticket = fetch_relay_ticket_from_state(&state).await;
+        assert_eq!(ticket.as_deref(), Some("agent-ws-ticket"));
     }
 }
