@@ -1,6 +1,6 @@
 [package]
 name = "oriel-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99.1"
 publish = false
@@ -24,8 +24,15 @@ futures-util = "0.3"
 getrandom = "0.4"
 hex = "0.4"
 http = "1"
+httparse = "1.10"
 ipnet = "2"
+oriel-agent-proto = { path = "../pk-core/crates/oriel-agent-proto" }
+oriel-domain = { path = "../pk-core/crates/oriel-domain" }
+oriel-holder = { path = "../pk-core/crates/oriel-holder" }
+oriel-ipc-proto = { path = "../pk-core/crates/oriel-ipc-proto" }
+rcgen = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 schemars = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -33,6 +40,7 @@ sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "io-std", "net", "process", "sync", "time", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 url = "2"
@@ -42,10 +50,9 @@ zeroize = { version = "1.9", features = ["derive"] }
 [dev-dependencies]
 axum = "0.8"
 http-body-util = "0.1"
-rcgen = "0.13"
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 tempfile = "3"
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints.rust]

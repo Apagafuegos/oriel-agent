@@ -2,8 +2,13 @@
 
 pub mod blind_http;
 pub mod browser_fill;
+pub mod ca;
+pub mod doctor;
+pub mod errors;
 pub mod handles;
 pub mod mcp;
 pub mod policy;
+pub mod project;
+pub mod proxy;
 pub mod redactor;
 pub mod ssrf;
