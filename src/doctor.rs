@@ -116,7 +116,10 @@ fn sudo_available() -> bool {
 #[cfg(target_os = "linux")]
 fn platform_probe(obs: &mut PrivilegeObservation) -> Option<u32> {
     let uid: Option<u32> = cmd_output("id", &["-u"]).and_then(|s| s.trim().parse().ok());
-    obs.current_user = cmd_output("id", &["-un"]).unwrap_or_default().trim().to_string();
+    obs.current_user = cmd_output("id", &["-un"])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let groups = cmd_output("id", &["-Gn"]).unwrap_or_default();
     obs.privileged_groups = groups
         .split_whitespace()
@@ -131,7 +134,10 @@ fn platform_probe(obs: &mut PrivilegeObservation) -> Option<u32> {
 #[cfg(target_os = "macos")]
 fn platform_probe(obs: &mut PrivilegeObservation) -> Option<u32> {
     let uid: Option<u32> = cmd_output("id", &["-u"]).and_then(|s| s.trim().parse().ok());
-    obs.current_user = cmd_output("id", &["-un"]).unwrap_or_default().trim().to_string();
+    obs.current_user = cmd_output("id", &["-un"])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let groups = cmd_output("id", &["-Gn"]).unwrap_or_default();
     obs.privileged_groups = groups
         .split_whitespace()
@@ -145,7 +151,10 @@ fn platform_probe(obs: &mut PrivilegeObservation) -> Option<u32> {
 
 #[cfg(target_os = "windows")]
 fn platform_probe(obs: &mut PrivilegeObservation) -> Option<u32> {
-    obs.current_user = cmd_output("whoami", &[]).unwrap_or_default().trim().to_string();
+    obs.current_user = cmd_output("whoami", &[])
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let groups = cmd_output("whoami", &["/groups"]).unwrap_or_default();
     if groups.contains("S-1-5-32-544") {
         obs.is_root_or_admin = true;

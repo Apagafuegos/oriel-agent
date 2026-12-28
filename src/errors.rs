@@ -3,14 +3,29 @@
 /// Every agent refusal/failure with plain-language explanation and next step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionableError {
-    NoHolderReachable { offline_holders: Vec<String> },
-    ApprovalTimedOut { login: String },
-    ApprovalDenied { login: String },
-    AccessInsufficient { login: String, required: String },
-    HostNotAllowed { login: String, host: String },
+    NoHolderReachable {
+        offline_holders: Vec<String>,
+    },
+    ApprovalTimedOut {
+        login: String,
+    },
+    ApprovalDenied {
+        login: String,
+    },
+    AccessInsufficient {
+        login: String,
+        required: String,
+    },
+    HostNotAllowed {
+        login: String,
+        host: String,
+    },
     HolderLocked,
     HolderStopped,
-    TlsCertIgnored { program: String, base_url_env: Option<String> },
+    TlsCertIgnored {
+        program: String,
+        base_url_env: Option<String>,
+    },
     RateLimited,
     NotPaired,
 }
@@ -55,10 +70,13 @@ impl ActionableError {
     pub fn what_helps(&self) -> String {
         match self {
             Self::NoHolderReachable { .. } => {
-                "Unlock your vault on a paired device, make sure it is online, then retry.".to_string()
+                "Unlock your vault on a paired device, make sure it is online, then retry."
+                    .to_string()
             }
             Self::ApprovalTimedOut { login } => {
-                format!("Retry and approve the prompt for `{login}` on your device before it expires.")
+                format!(
+                    "Retry and approve the prompt for `{login}` on your device before it expires."
+                )
             }
             Self::ApprovalDenied { login } => {
                 format!("Ask the approver to allow `{login}` on your device, then retry.")
@@ -67,16 +85,22 @@ impl ActionableError {
                 format!("Run `oriel use {login} --access read_write` or update the project access.")
             }
             Self::HostNotAllowed { login, host } => {
-                format!("Add `{host}` to the allowed hosts for `{login}` on your device, then retry.")
+                format!(
+                    "Add `{host}` to the allowed hosts for `{login}` on your device, then retry."
+                )
             }
             Self::HolderLocked => {
                 "Unlock the vault on your device with your OS biometric or passphrase, then retry."
                     .to_string()
             }
             Self::HolderStopped => {
-                "Start the Oriel desktop app or holder service on your device, then retry.".to_string()
+                "Start the Oriel desktop app or holder service on your device, then retry."
+                    .to_string()
             }
-            Self::TlsCertIgnored { program, base_url_env } => match base_url_env {
+            Self::TlsCertIgnored {
+                program,
+                base_url_env,
+            } => match base_url_env {
                 Some(var) => format!(
                     "Point `{program}` at the Oriel proxy via `{var}` or trust the Oriel TLS certificate."
                 ),
@@ -104,12 +128,18 @@ mod tests {
 
     fn all_variants() -> Vec<ActionableError> {
         vec![
-            ActionableError::NoHolderReachable { offline_holders: vec![] },
+            ActionableError::NoHolderReachable {
+                offline_holders: vec![],
+            },
             ActionableError::NoHolderReachable {
                 offline_holders: vec!["laptop".to_string(), "phone".to_string()],
             },
-            ActionableError::ApprovalTimedOut { login: "github".to_string() },
-            ActionableError::ApprovalDenied { login: "github".to_string() },
+            ActionableError::ApprovalTimedOut {
+                login: "github".to_string(),
+            },
+            ActionableError::ApprovalDenied {
+                login: "github".to_string(),
+            },
             ActionableError::AccessInsufficient {
                 login: "github".to_string(),
                 required: "read_write".to_string(),
@@ -138,7 +168,10 @@ mod tests {
         for err in all_variants() {
             let happened = err.what_happened();
             let helps = err.what_helps();
-            assert!(!happened.trim().is_empty(), "empty what_happened for {err:?}");
+            assert!(
+                !happened.trim().is_empty(),
+                "empty what_happened for {err:?}"
+            );
             assert!(!helps.trim().is_empty(), "empty what_helps for {err:?}");
             let displayed = err.to_string();
             assert!(displayed.contains(&happened));

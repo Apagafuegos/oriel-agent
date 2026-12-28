@@ -147,16 +147,18 @@ impl LocalBaseUrlProxy {
     ) -> Result<Self, ProxyError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let host = target_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let host = target_host
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
 
         let task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let host = host.clone();
                 let holder = Arc::clone(&holder);
                 tokio::spawn(async move {
-                    let _ =
-                        serve_http1_via_holder(&mut stream, run_id, &host, target_port, holder)
-                            .await;
+                    let _ = serve_http1_via_holder(&mut stream, run_id, &host, target_port, holder)
+                        .await;
                 });
             }
         });
@@ -205,7 +207,11 @@ async fn handle_proxy_conn(
         .unwrap_or("");
 
     let auth_ok = provided_auth.len() == expected_proxy_auth.len()
-        && bool::from(provided_auth.as_bytes().ct_eq(expected_proxy_auth.as_bytes()));
+        && bool::from(
+            provided_auth
+                .as_bytes()
+                .ct_eq(expected_proxy_auth.as_bytes()),
+        );
 
     if !auth_ok {
         client

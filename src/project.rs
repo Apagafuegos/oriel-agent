@@ -49,9 +49,9 @@ impl ProjectConfig {
                 });
                 continue;
             }
-            let (key, value) = line
-                .split_once('=')
-                .ok_or_else(|| ProjectError::Parse(format!("line {}: expected key = value", idx + 1)))?;
+            let (key, value) = line.split_once('=').ok_or_else(|| {
+                ProjectError::Parse(format!("line {}: expected key = value", idx + 1))
+            })?;
             let key = key.trim();
             let value = value.trim();
             if FORBIDDEN_KEYS.contains(&key) {
@@ -60,9 +60,9 @@ impl ProjectConfig {
                     idx + 1
                 )));
             }
-            let login = current
-                .as_mut()
-                .ok_or_else(|| ProjectError::Parse(format!("line {}: key outside [[login]]", idx + 1)))?;
+            let login = current.as_mut().ok_or_else(|| {
+                ProjectError::Parse(format!("line {}: key outside [[login]]", idx + 1))
+            })?;
             match key {
                 "name" => login.name = parse_string(value, idx + 1)?,
                 "service" => login.service = Some(parse_string(value, idx + 1)?),
@@ -93,7 +93,9 @@ impl ProjectConfig {
 
     fn finish_login(&mut self, login: ProjectLogin) -> Result<(), ProjectError> {
         if login.name.trim().is_empty() {
-            return Err(ProjectError::Parse("[[login]] requires a non-empty `name`".to_string()));
+            return Err(ProjectError::Parse(
+                "[[login]] requires a non-empty `name`".to_string(),
+            ));
         }
         self.logins.push(login);
         Ok(())
@@ -101,7 +103,9 @@ impl ProjectConfig {
 
     /// Deterministic serialization; output never contains secrets.
     pub fn to_toml_string(&self) -> String {
-        let mut out = String::from("# Oriel project login references (contains no secrets; safe to commit)\n");
+        let mut out = String::from(
+            "# Oriel project login references (contains no secrets; safe to commit)\n",
+        );
         for login in &self.logins {
             out.push_str("\n[[login]]\n");
             out.push_str(&format!("name = \"{}\"\n", escape(&login.name)));
@@ -110,7 +114,11 @@ impl ProjectConfig {
             }
             out.push_str(&format!("access = \"{}\"\n", escape(&login.access)));
             if !login.env_vars.is_empty() {
-                let envs: Vec<String> = login.env_vars.iter().map(|v| format!("\"{}\"", escape(v))).collect();
+                let envs: Vec<String> = login
+                    .env_vars
+                    .iter()
+                    .map(|v| format!("\"{}\"", escape(v)))
+                    .collect();
                 out.push_str(&format!("env = [{}]\n", envs.join(", ")));
             }
         }
@@ -170,7 +178,9 @@ fn strip_comment(line: &str) -> &str {
 fn parse_string(value: &str, line: usize) -> Result<String, ProjectError> {
     let bytes = value.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
-        return Err(ProjectError::Parse(format!("line {line}: expected quoted string")));
+        return Err(ProjectError::Parse(format!(
+            "line {line}: expected quoted string"
+        )));
     }
     let inner = &value[1..value.len() - 1];
     let mut out = String::new();
@@ -231,7 +241,9 @@ fn parse_string_array(value: &str, line: usize) -> Result<Vec<String>, ProjectEr
                 }
                 ',' | ' ' | '\t' => {
                     if !current.trim().is_empty() {
-                        return Err(ProjectError::Parse(format!("line {line}: expected quoted string")));
+                        return Err(ProjectError::Parse(format!(
+                            "line {line}: expected quoted string"
+                        )));
                     }
                     current.clear();
                 }
@@ -276,7 +288,11 @@ mod tests {
         assert_eq!(cfg.logins[1].service, None);
         assert_eq!(cfg.logins[1].access, "read_write");
         let out = cfg.to_toml_string();
-        assert!(out.starts_with("# Oriel project login references (contains no secrets; safe to commit)"));
+        assert!(
+            out.starts_with(
+                "# Oriel project login references (contains no secrets; safe to commit)"
+            )
+        );
         assert_eq!(ProjectConfig::parse(&out).unwrap(), cfg);
     }
 

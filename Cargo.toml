@@ -26,10 +26,10 @@ hex = "0.4"
 http = "1"
 httparse = "1.10"
 ipnet = "2"
-oriel-agent-proto = { path = "../pk-core/crates/oriel-agent-proto" }
-oriel-domain = { path = "../pk-core/crates/oriel-domain" }
-oriel-holder = { path = "../pk-core/crates/oriel-holder" }
-oriel-ipc-proto = { path = "../pk-core/crates/oriel-ipc-proto" }
+oriel-agent-proto = { git = "https://github.com/Apagafuegos/oriel-core", rev = "f822afc" }
+oriel-domain = { git = "https://github.com/Apagafuegos/oriel-core", rev = "f822afc" }
+oriel-holder = { git = "https://github.com/Apagafuegos/oriel-core", rev = "f822afc" }
+oriel-ipc-proto = { git = "https://github.com/Apagafuegos/oriel-core", rev = "f822afc" }
 rcgen = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
@@ -41,6 +41,7 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "io-std", "net", "process", "sync", "time", "fs"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 url = "2"

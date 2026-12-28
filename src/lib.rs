@@ -13,4 +13,5 @@ pub mod policy;
 pub mod project;
 pub mod proxy;
 pub mod redactor;
+pub mod relay_client;
 pub mod ssrf;

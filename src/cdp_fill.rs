@@ -179,11 +179,8 @@ mod tests {
                 page_origin: "http://login.example.com/".to_owned()
             }
         );
-        let local = verify_cdp_origin(
-            "http://localhost:3000/login",
-            &["localhost".to_owned()],
-        )
-        .unwrap();
+        let local =
+            verify_cdp_origin("http://localhost:3000/login", &["localhost".to_owned()]).unwrap();
         assert_eq!(local, "http://localhost:3000");
     }
 
@@ -216,9 +213,13 @@ mod tests {
     #[test]
     fn outcome_json_never_contains_secret() {
         let secret = "hunter2-super-secret";
-        let (_steps, outcome) =
-            execute_blind_cdp_plan("https://login.example.com/login", &hosts(), &["password"], true)
-                .unwrap();
+        let (_steps, outcome) = execute_blind_cdp_plan(
+            "https://login.example.com/login",
+            &hosts(),
+            &["password"],
+            true,
+        )
+        .unwrap();
         assert!(outcome.submitted);
         assert_eq!(outcome.fields, vec!["password".to_owned()]);
         let encoded = serde_json::to_string(&outcome).unwrap();

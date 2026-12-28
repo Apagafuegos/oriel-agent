@@ -12,9 +12,11 @@ use oriel_agent::{
         RevocationCache,
     },
     project::{PROJECT_FILE_NAME, ProjectConfig, ProjectLogin},
+    proxy::{HolderClient, LocalBaseUrlProxy, RunProxy},
+    relay_client::{AgentPairingState, RelayHolderClient, pair_over_ws},
 };
-use oriel_domain::services::find_service_by_id;
-use oriel_ipc_proto::BridgeIdentity;
+use oriel_agent_proto::{RunId, Want};
+use oriel_domain::{agent::AccessLevel, services::find_service_by_id};
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
@@ -37,9 +39,21 @@ enum McpTransport {
 enum Commands {
     /// Pair this machine with an Oriel holder using 5-word Noise verification
     Link {
-        /// Optional holder label or server URL
+        /// Oriel server URL (e.g. https://vault.example.com)
         #[arg(long)]
         server: Option<String>,
+
+        /// Pairing code displayed on your Desktop or Android holder
+        #[arg(long)]
+        code: Option<String>,
+
+        /// Short-lived relay ticket from `/api/v1/relay/ticket` (or set `ORIEL_RELAY_TICKET`)
+        #[arg(long)]
+        ticket: Option<String>,
+
+        /// Human label for this paired holder (e.g. "Work Laptop" or "Pixel 9")
+        #[arg(long, default_value = "Oriel Holder")]
+        label: String,
     },
     /// Show pairing status, holder reachability, and host isolation verdict
     Status {
@@ -76,6 +90,10 @@ enum Commands {
     },
     /// Run any program with placeholders and the private loopback proxy
     Run {
+        /// Optional relay WebSocket URL (or set `ORIEL_RELAY_WS`)
+        #[arg(long)]
+        relay_ws: Option<String>,
+
         /// Program to execute (shells and interpreters included; zero real secrets on this host)
         #[arg(required = true)]
         program: String,
@@ -106,6 +124,17 @@ enum Commands {
     },
     /// Inspect configured MCP blind-secret tool schemas
     Tools,
+}
+
+fn http_to_ws_origin(server: &str) -> String {
+    let trimmed = server.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 #[tokio::main]
@@ -145,25 +174,101 @@ async fn main() -> ExitCode {
     );
 
     match cli.command {
-        Commands::Link { server: srv } => match BridgeIdentity::generate() {
-            Ok(id) => {
-                let target = srv.unwrap_or_else(|| "oriel-server relay".to_owned());
-                println!("Generated hybrid agent identity (X-Wing + Ed25519/ML-DSA-65).");
-                println!("Target: {target}");
-                println!(
-                    "Public key size: {} bytes (compare the 5 pairing words on your holder to finish).",
-                    id.public().kem_pk.len() + id.public().sig_pk.len()
-                );
-                ExitCode::SUCCESS
+        Commands::Link {
+            server: srv,
+            code,
+            ticket,
+            label,
+        } => {
+            let state_path = AgentPairingState::default_path();
+            let mut state = match AgentPairingState::load(&state_path) {
+                Ok(Some(existing)) => existing,
+                Ok(None) => match AgentPairingState::generate(srv.clone()) {
+                    Ok(fresh) => fresh,
+                    Err(err) => {
+                        eprintln!("failed to initialize agent identity: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                Err(err) => {
+                    eprintln!("failed to load pairing state: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(s) = &srv {
+                state.server_url = Some(s.clone());
             }
-            Err(err) => {
-                eprintln!("failed to initialize agent identity: {err}");
-                ExitCode::FAILURE
+            let identity = match state.identity() {
+                Ok(id) => id,
+                Err(err) => {
+                    eprintln!("invalid agent identity: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(err) = state.save(&state_path) {
+                eprintln!("failed to save pairing state: {err}");
+                return ExitCode::FAILURE;
             }
-        },
+
+            let resolved_ticket = ticket.or_else(|| std::env::var("ORIEL_RELAY_TICKET").ok());
+            match (
+                state.server_url.as_deref(),
+                code.as_deref(),
+                resolved_ticket.as_deref(),
+            ) {
+                (Some(srv_url), Some(pair_code), Some(tok)) => {
+                    let ws_base = http_to_ws_origin(srv_url);
+                    let ws_url = format!(
+                        "{ws_base}/api/v1/relay/pair/ws?ticket={tok}&code={pair_code}&role=agent"
+                    );
+                    match pair_over_ws(&ws_url, &identity, |words| {
+                        println!("Compare these 5 words on your Oriel holder:");
+                        println!("  {}", words.join(" "));
+                    })
+                    .await
+                    {
+                        Ok(peer) => {
+                            if let Err(err) = state
+                                .add_holder(label.clone(), &peer)
+                                .and_then(|()| state.save(&state_path))
+                            {
+                                eprintln!("failed to persist paired holder: {err}");
+                                return ExitCode::FAILURE;
+                            }
+                            println!("Paired with `{label}`.");
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("pairing failed: {err}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                _ => {
+                    let target = state.server_url.as_deref().unwrap_or("oriel-server relay");
+                    println!("Initialized hybrid agent identity (X-Wing + Ed25519/ML-DSA-65).");
+                    println!("Target: {target}");
+                    println!(
+                        "Public key size: {} bytes (pass --server, --code, and --ticket to complete 5-word pairing).",
+                        identity.public().kem_pk.len() + identity.public().sig_pk.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+            }
+        }
         Commands::Status { broker_uid } => {
             let report = run_doctor(broker_uid);
             println!("Oriel Agent Status");
+            let state_path = AgentPairingState::default_path();
+            if let Ok(Some(state)) = AgentPairingState::load(&state_path) {
+                println!(
+                    "Paired holders: {} (server: {})",
+                    state.paired_holders.len(),
+                    state.server_url.as_deref().unwrap_or("not set")
+                );
+            } else {
+                println!("Paired holders: 0 (run `oriel link`)");
+            }
             println!("{report}");
             if let Ok(cwd) = std::env::current_dir()
                 && let Ok(Some((path, cfg))) = ProjectConfig::load_from_dir(&cwd)
@@ -238,32 +343,11 @@ async fn main() -> ExitCode {
             println!("Recorded login reference `{login}` in {}", path.display());
             ExitCode::SUCCESS
         }
-        Commands::Run { program, args } => {
-            // Check pairing/holder reachability before spawning when project logins are configured.
-            if let Ok(cwd) = std::env::current_dir()
-                && let Ok(Some((_, cfg))) = ProjectConfig::load_from_dir(&cwd)
-                && !cfg.logins.is_empty()
-            {
-                eprintln!("{}", ActionableError::NotPaired);
-                return ExitCode::FAILURE;
-            }
-            match tokio::process::Command::new(&program)
-                .args(&args)
-                .status()
-                .await
-            {
-                Ok(status) => ExitCode::from(
-                    status
-                        .code()
-                        .and_then(|c| u8::try_from(c.clamp(0, 255)).ok())
-                        .unwrap_or(1),
-                ),
-                Err(err) => {
-                    eprintln!("failed to execute `{program}`: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Commands::Run {
+            relay_ws,
+            program,
+            args,
+        } => run_command_with_holder(relay_ws, program, args).await,
         Commands::Tools => {
             match serde_json::to_string_pretty(&server.tool_definitions()) {
                 Ok(text) => println!("{text}"),
@@ -304,6 +388,236 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
+        }
+    }
+}
+
+async fn run_command_with_holder(
+    relay_ws: Option<String>,
+    program: String,
+    args: Vec<String>,
+) -> ExitCode {
+    let project_cfg = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| ProjectConfig::load_from_dir(&cwd).ok().flatten())
+        .map(|(_, cfg)| cfg);
+
+    let needs_holder = project_cfg
+        .as_ref()
+        .is_some_and(|cfg| !cfg.logins.is_empty());
+
+    let ws_url = relay_ws.or_else(|| std::env::var("ORIEL_RELAY_WS").ok());
+    if !needs_holder && ws_url.is_none() {
+        return exec_direct(&program, &args).await;
+    }
+
+    let state_path = AgentPairingState::default_path();
+    let Ok(Some(state)) = AgentPairingState::load(&state_path) else {
+        eprintln!("{}", ActionableError::NotPaired);
+        return ExitCode::FAILURE;
+    };
+    let pinned: Vec<_> = state
+        .paired_holders
+        .iter()
+        .filter_map(|h| h.public_identity().ok())
+        .collect();
+    if pinned.is_empty() {
+        eprintln!("{}", ActionableError::NotPaired);
+        return ExitCode::FAILURE;
+    }
+    let Some(ws_url) = ws_url else {
+        eprintln!(
+            "{}",
+            ActionableError::NoHolderReachable {
+                offline_holders: state
+                    .paired_holders
+                    .iter()
+                    .map(|h| h.label.clone())
+                    .collect(),
+            }
+        );
+        return ExitCode::FAILURE;
+    };
+    let Ok(identity) = state.identity() else {
+        eprintln!("{}", ActionableError::NotPaired);
+        return ExitCode::FAILURE;
+    };
+
+    let holder = match RelayHolderClient::connect_ws(&ws_url, &identity, &pinned).await {
+        Ok(client) => Arc::new(client),
+        Err(err) => {
+            eprintln!(
+                "{}\n({err})",
+                ActionableError::NoHolderReachable {
+                    offline_holders: state
+                        .paired_holders
+                        .iter()
+                        .map(|h| h.label.clone())
+                        .collect(),
+                }
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut run_id: RunId = [0u8; 16];
+    if getrandom::fill(&mut run_id).is_err() {
+        eprintln!("CSPRNG failure generating run id");
+        return ExitCode::FAILURE;
+    }
+
+    let mut grants = holder
+        .begin(run_id, format!("oriel run {program}"))
+        .await
+        .unwrap_or_default();
+
+    if grants.is_empty()
+        && let Some(cfg) = &project_cfg
+        && !cfg.logins.is_empty()
+    {
+        let found = holder.find(String::new()).await.unwrap_or_default();
+        let mut wants = Vec::new();
+        for want_login in &cfg.logins {
+            if let Some(matched) = found
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(&want_login.name))
+            {
+                let access = if want_login.access == "read_write" {
+                    AccessLevel::ReadWrite
+                } else {
+                    AccessLevel::Read
+                };
+                wants.push(Want {
+                    handle: matched.handle.clone(),
+                    access,
+                    host_hint: matched.hosts.first().cloned(),
+                });
+            }
+        }
+        if !wants.is_empty()
+            && let Ok(approved) = holder
+                .ask(Some(run_id), wants, format!("oriel run {program}"))
+                .await
+        {
+            grants = approved;
+        }
+    }
+
+    if needs_holder && grants.is_empty() {
+        let _ = holder.end_run(run_id).await;
+        eprintln!(
+            "{}",
+            ActionableError::ApprovalDenied {
+                login: project_cfg
+                    .as_ref()
+                    .and_then(|c| c.logins.first())
+                    .map_or_else(|| "login".to_owned(), |l| l.name.clone()),
+            }
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let approved_hosts: Vec<String> = grants
+        .iter()
+        .flat_map(|g| g.hosts.iter().cloned())
+        .collect();
+
+    let proxy = match RunProxy::start(
+        run_id,
+        approved_hosts,
+        Arc::clone(&holder) as Arc<dyn HolderClient>,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = holder.end_run(run_id).await;
+            eprintln!("failed to start loopback proxy: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let ca_path = std::env::temp_dir().join(format!("oriel-run-ca-{}.pem", hex::encode(run_id)));
+    if let Err(err) = std::fs::write(&ca_path, proxy.ca_pem()) {
+        proxy.shutdown();
+        let _ = holder.end_run(run_id).await;
+        eprintln!("failed to write run CA certificate: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let mut base_url_proxies = Vec::new();
+    let mut cmd = tokio::process::Command::new(&program);
+    cmd.args(&args)
+        .env("HTTP_PROXY", proxy.proxy_url())
+        .env("HTTPS_PROXY", proxy.proxy_url())
+        .env("ALL_PROXY", proxy.proxy_url())
+        .env("http_proxy", proxy.proxy_url())
+        .env("https_proxy", proxy.proxy_url())
+        .env("SSL_CERT_FILE", &ca_path)
+        .env("NODE_EXTRA_CA_CERTS", &ca_path)
+        .env("REQUESTS_CA_BUNDLE", &ca_path)
+        .env("CURL_CA_BUNDLE", &ca_path)
+        .env("GIT_SSL_CAINFO", &ca_path);
+
+    for grant in &grants {
+        for var in &grant.env_vars {
+            cmd.env(var, &grant.placeholder);
+        }
+        if !grant.base_url_env_vars.is_empty()
+            && let Some(first_host) = grant.hosts.first()
+            && let Ok(local) = LocalBaseUrlProxy::start(
+                run_id,
+                first_host.clone(),
+                443,
+                Arc::clone(&holder) as Arc<dyn HolderClient>,
+            )
+            .await
+        {
+            let url = local.base_url();
+            for var in &grant.base_url_env_vars {
+                cmd.env(var, &url);
+            }
+            base_url_proxies.push(local);
+        }
+    }
+
+    let exit_code = match cmd.status().await {
+        Ok(status) => ExitCode::from(
+            status
+                .code()
+                .and_then(|c| u8::try_from(c.clamp(0, 255)).ok())
+                .unwrap_or(1),
+        ),
+        Err(err) => {
+            eprintln!("failed to execute `{program}`: {err}");
+            ExitCode::FAILURE
+        }
+    };
+
+    for p in base_url_proxies {
+        p.shutdown();
+    }
+    proxy.shutdown();
+    let _ = std::fs::remove_file(&ca_path);
+    let _ = holder.end_run(run_id).await;
+    exit_code
+}
+
+async fn exec_direct(program: &str, args: &[String]) -> ExitCode {
+    match tokio::process::Command::new(program)
+        .args(args)
+        .status()
+        .await
+    {
+        Ok(status) => ExitCode::from(
+            status
+                .code()
+                .and_then(|c| u8::try_from(c.clamp(0, 255)).ok())
+                .unwrap_or(1),
+        ),
+        Err(err) => {
+            eprintln!("failed to execute `{program}`: {err}");
+            ExitCode::FAILURE
         }
     }
 }

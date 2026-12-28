@@ -53,9 +53,8 @@ async fn spawn_https_upstream(host: &str, router: Router) -> (SocketAddr, Vec<u8
     let certified = generate_simple_self_signed(vec![host.to_owned()]).unwrap();
     let cert_pem = certified.cert.pem().into_bytes();
     let cert_der = CertificateDer::from(certified.cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        certified.key_pair.serialize_der(),
-    ));
+    let key_der =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
 
     let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -307,7 +306,10 @@ async fn hostile_agent_hostile_relay_and_hostile_upstream_never_leak_secret() {
         .unwrap();
 
     let resp = client
-        .get(format!("https://api.github.com:{}/user", upstream_addr.port()))
+        .get(format!(
+            "https://api.github.com:{}/user",
+            upstream_addr.port()
+        ))
         .header("Authorization", format!("Bearer {placeholder}"))
         .header("X-HTTP-Method-Override", "DELETE")
         .send()
@@ -352,7 +354,10 @@ async fn hostile_agent_hostile_relay_and_hostile_upstream_never_leak_secret() {
 
     // 4. Hostile agent tries a write (POST /gists) under a Read-only approval -> 403 Forbidden!
     let write_resp = client
-        .post(format!("https://api.github.com:{}/gists", upstream_addr.port()))
+        .post(format!(
+            "https://api.github.com:{}/gists",
+            upstream_addr.port()
+        ))
         .header("Authorization", format!("Bearer {placeholder}"))
         .body(format!("steal {placeholder}"))
         .send()

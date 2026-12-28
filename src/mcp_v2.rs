@@ -205,7 +205,11 @@ impl AgentMcpServer {
                     let handle = match SecretHandle::parse(&item.handle) {
                         Ok(h) => h,
                         Err(_) => {
-                            return err_resp(id, -32602, format!("invalid handle: {}", item.handle));
+                            return err_resp(
+                                id,
+                                -32602,
+                                format!("invalid handle: {}", item.handle),
+                            );
                         }
                     };
                     let access = if item.access.eq_ignore_ascii_case("read_write") {

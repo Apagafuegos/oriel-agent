@@ -9,8 +9,7 @@ use oriel_agent::{
         BrowserFillService, FillPolicy,
     },
     handles::{
-        BlindGenerateRequest, GenerationSpec, InMemoryVaultBackend, PkRef, SecretKind,
-        VaultBackend,
+        BlindGenerateRequest, GenerationSpec, InMemoryVaultBackend, PkRef, SecretKind, VaultBackend,
     },
     mcp::BlindSecretsMcpServer,
     policy::{
