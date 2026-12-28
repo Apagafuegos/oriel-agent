@@ -3,6 +3,7 @@
 pub mod blind_http;
 pub mod browser_fill;
 pub mod ca;
+pub mod cdp_fill;
 pub mod doctor;
 pub mod errors;
 pub mod handles;
