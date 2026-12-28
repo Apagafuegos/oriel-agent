@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{
-    blind_exec::{BlindExecRequest, BlindExecRunner},
     blind_http::{BlindHttpProxy, BlindHttpRequest},
     browser_fill::{BrowserFillDispatcher, BrowserFillRequest, BrowserFillService},
     handles::{BlindGenerateRequest, PkRef, VaultBackend},
@@ -66,7 +65,6 @@ pub struct BlindSecretsMcpServer {
     vault: Arc<dyn VaultBackend>,
     policy: PolicyEngine,
     http_proxy: BlindHttpProxy,
-    exec_runner: BlindExecRunner,
     browser_fill: BrowserFillService,
 }
 
@@ -77,14 +75,12 @@ impl BlindSecretsMcpServer {
         browser_dispatcher: Arc<dyn BrowserFillDispatcher>,
     ) -> Self {
         let http_proxy = BlindHttpProxy::new(Arc::clone(&vault), policy.clone());
-        let exec_runner = BlindExecRunner::new(Arc::clone(&vault), policy.clone());
         let browser_fill =
             BrowserFillService::new(Arc::clone(&vault), policy.clone(), browser_dispatcher);
         Self {
             vault,
             policy,
             http_proxy,
-            exec_runner,
             browser_fill,
         }
     }
@@ -117,11 +113,6 @@ impl BlindSecretsMcpServer {
                     "name": "blind_http_request",
                     "description": "Execute a domain-bound HTTPS request substituting {{pk_ref:<id>:<field>}} placeholders or Bearer/Basic auth bindings and redacting all reflected secret encodings from the response.",
                     "inputSchema": schema_for!(BlindHttpRequest),
-                },
-                {
-                    "name": "blind_exec",
-                    "description": "Run an explicitly allowlisted CLI binary with blind env/file secret injection and multi-encoding stdout/stderr redaction (shells/interpreters are strictly blocked).",
-                    "inputSchema": schema_for!(BlindExecRequest),
                 },
                 {
                     "name": "browser_fill_credential",
@@ -290,17 +281,6 @@ impl BlindSecretsMcpServer {
                     Err(e) => return err_response(id, -32602, format!("invalid arguments: {e}")),
                 };
                 self.http_proxy
-                    .execute(&args)
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
-            }
-            "blind_exec" => {
-                let args: BlindExecRequest = match serde_json::from_value(parsed.arguments) {
-                    Ok(a) => a,
-                    Err(e) => return err_response(id, -32602, format!("invalid arguments: {e}")),
-                };
-                self.exec_runner
                     .execute(&args)
                     .await
                     .map_err(|e| e.to_string())

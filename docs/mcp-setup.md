@@ -1,6 +1,6 @@
 # MCP Host Setup Guide (`oriel-agent`)
 
-`oriel` exposes a lean, static Rust MCP server over `stdio` (`oriel mcp --transport stdio`) providing strictly the six Zero-Exposure Blind Secret tools (`list_secret_handles`, `get_secret_metadata`, `generate_and_store_secret`, `blind_http_request`, `blind_exec`, `browser_fill_credential`).
+`oriel` exposes a lean, static Rust MCP server over `stdio` (`oriel mcp --transport stdio`) providing Zero-Exposure Blind Secret tools (`list_secret_handles`, `get_secret_metadata`, `generate_and_store_secret`, `blind_http_request`, `browser_fill_credential`).
 
 ---
 
@@ -64,14 +64,6 @@ oriel tools
 
 ---
 
-## 4. Developer CLI (`oriel run`)
+## 4. Secret Isolation
 
-Inject bound secrets strictly into an allowlisted binary without printing plaintext to the terminal or shell history:
-
-```bash
-oriel run \
-  --env PGPASSWORD=pk_ref:staging_db_01:password \
-  -- psql -h db.staging.internal -U app -c "SELECT 1;"
-```
-
-General-purpose shells and interpreters (`sh`, `bash`, `python3`, `node`, `perl`, `ruby`, `curl`, etc.) are unconditionally blocked in agent mode before any secret is resolved.
+Real credentials are never injected into local subprocess environment variables or temporary files on the agent's machine. All secret substitution happens exclusively at the trusted Oriel holder.

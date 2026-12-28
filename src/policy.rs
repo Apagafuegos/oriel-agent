@@ -26,7 +26,6 @@ pub enum GrantOperation {
     List,
     Generate,
     Http,
-    Exec,
     BrowserFill,
 }
 
@@ -78,9 +77,6 @@ pub enum PolicyError {
 
     #[error("target host '{host}' violates allowed_domains binding")]
     DomainBindingViolation { host: String },
-
-    #[error("binary '{binary}' is not allowlisted for blind_exec")]
-    BinaryNotAllowlisted { binary: String },
 
     #[error("user denied HITL approval request")]
     UserDenied,
@@ -429,7 +425,7 @@ impl PolicyEngine {
             .await
     }
 
-    /// Enforce grant checks + HITL approval for non-domain operations (e.g., `blind_exec`, `generate`).
+    /// Enforce grant checks + HITL approval for non-domain operations (e.g., `list`, `generate`).
     pub async fn authorize_operation(
         &self,
         operation: GrantOperation,
@@ -533,7 +529,6 @@ pub const fn op_str(op: GrantOperation) -> &'static str {
         GrantOperation::List => "list_secret_handles",
         GrantOperation::Generate => "generate_and_store_secret",
         GrantOperation::Http => "blind_http_request",
-        GrantOperation::Exec => "blind_exec",
         GrantOperation::BrowserFill => "browser_fill_credential",
     }
 }
