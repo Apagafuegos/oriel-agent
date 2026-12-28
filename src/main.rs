@@ -13,7 +13,9 @@ use oriel_agent::{
     },
     project::{PROJECT_FILE_NAME, ProjectConfig, ProjectLogin},
     proxy::{HolderClient, LocalBaseUrlProxy, RunProxy},
-    relay_client::{AgentPairingState, RelayHolderClient, pair_over_ws},
+    relay_client::{
+        AgentPairingState, RelayHolderClient, fetch_relay_ticket, http_to_ws_origin, pair_over_ws,
+    },
 };
 use oriel_agent_proto::{RunId, Want};
 use oriel_domain::{agent::AccessLevel, services::find_service_by_id};
@@ -126,17 +128,6 @@ enum Commands {
     Tools,
 }
 
-fn http_to_ws_origin(server: &str) -> String {
-    let trimmed = server.trim().trim_end_matches('/');
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -210,7 +201,20 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
 
-            let resolved_ticket = ticket.or_else(|| std::env::var("ORIEL_RELAY_TICKET").ok());
+            let resolved_ticket = match ticket.or_else(|| std::env::var("ORIEL_RELAY_TICKET").ok())
+            {
+                Some(t) => Some(t),
+                None => {
+                    if let (Some(srv_url), Ok(tok)) = (
+                        state.server_url.as_deref(),
+                        std::env::var("ORIEL_ACCESS_TOKEN"),
+                    ) {
+                        fetch_relay_ticket(srv_url, &tok).await.ok()
+                    } else {
+                        None
+                    }
+                }
+            };
             match (
                 state.server_url.as_deref(),
                 code.as_deref(),
@@ -406,7 +410,30 @@ async fn run_command_with_holder(
         .as_ref()
         .is_some_and(|cfg| !cfg.logins.is_empty());
 
-    let ws_url = relay_ws.or_else(|| std::env::var("ORIEL_RELAY_WS").ok());
+    let ws_url = match relay_ws.or_else(|| std::env::var("ORIEL_RELAY_WS").ok()) {
+        Some(url) => Some(url),
+        None => {
+            if let Ok(Some(st)) = AgentPairingState::load(&AgentPairingState::default_path())
+                && let Some(srv_url) = st.server_url.as_deref()
+            {
+                let ticket = match std::env::var("ORIEL_RELAY_TICKET").ok() {
+                    Some(t) => Some(t),
+                    None => match std::env::var("ORIEL_ACCESS_TOKEN").ok() {
+                        Some(tok) => fetch_relay_ticket(srv_url, &tok).await.ok(),
+                        None => None,
+                    },
+                };
+                ticket.map(|t| {
+                    format!(
+                        "{}/api/v1/relay/ws?ticket={t}&role=agent",
+                        http_to_ws_origin(srv_url)
+                    )
+                })
+            } else {
+                None
+            }
+        }
+    };
     if !needs_holder && ws_url.is_none() {
         return exec_direct(&program, &args).await;
     }

@@ -161,6 +161,53 @@ impl AgentPairingState {
     }
 }
 
+/// Convert an `https://` or `http://` server origin into its `wss://` or `ws://` origin.
+#[must_use]
+pub fn http_to_ws_origin(server: &str) -> String {
+    let trimmed = server.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Request a fresh single-use relay ticket from `POST <server_url>/api/v1/relay/ticket`
+/// using an account access token.
+pub async fn fetch_relay_ticket(
+    server_url: &str,
+    access_token: &str,
+) -> Result<String, RelayClientError> {
+    #[derive(Deserialize)]
+    struct TicketResp {
+        ticket: String,
+    }
+    let url = format!(
+        "{}/api/v1/relay/ticket",
+        server_url.trim().trim_end_matches('/')
+    );
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| RelayClientError::Ws(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(RelayClientError::Ws(format!(
+            "relay ticket endpoint returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    let raw = resp
+        .bytes()
+        .await
+        .map_err(|e| RelayClientError::Ws(e.to_string()))?;
+    let body: TicketResp = serde_json::from_slice(&raw)?;
+    Ok(body.ticket)
+}
+
 /// Pair this agent with a holder over a WebSocket rendezvous URL
 /// (`ws(s)://.../api/v1/relay/pair/ws?ticket=...&code=...&role=agent`).
 ///

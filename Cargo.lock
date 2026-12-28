@@ -1666,8 +1666,8 @@ dependencies = [
 
 [[package]]
 name = "oriel-agent-proto"
-version = "0.10.0"
-source = "git+https://github.com/Apagafuegos/oriel-core?rev=f3ea3e9#f3ea3e9e8a50e1a68104aecac397858d92c072b2"
+version = "0.11.0"
+source = "git+https://github.com/Apagafuegos/oriel-core?tag=v0.11.0#383aabe11fa2f3596fcd7b172363d55fa6e2b7af"
 dependencies = [
  "oriel-domain",
  "oriel-ipc-proto",
@@ -1678,8 +1678,8 @@ dependencies = [
 
 [[package]]
 name = "oriel-crypto"
-version = "0.10.0"
-source = "git+https://github.com/Apagafuegos/oriel-core?rev=f3ea3e9#f3ea3e9e8a50e1a68104aecac397858d92c072b2"
+version = "0.11.0"
+source = "git+https://github.com/Apagafuegos/oriel-core?tag=v0.11.0#383aabe11fa2f3596fcd7b172363d55fa6e2b7af"
 dependencies = [
  "argon2",
  "blake2",
@@ -1706,8 +1706,8 @@ dependencies = [
 
 [[package]]
 name = "oriel-domain"
-version = "0.10.0"
-source = "git+https://github.com/Apagafuegos/oriel-core?rev=f3ea3e9#f3ea3e9e8a50e1a68104aecac397858d92c072b2"
+version = "0.11.0"
+source = "git+https://github.com/Apagafuegos/oriel-core?tag=v0.11.0#383aabe11fa2f3596fcd7b172363d55fa6e2b7af"
 dependencies = [
  "aes",
  "argon2",
@@ -1732,8 +1732,8 @@ dependencies = [
 
 [[package]]
 name = "oriel-holder"
-version = "0.10.0"
-source = "git+https://github.com/Apagafuegos/oriel-core?rev=f3ea3e9#f3ea3e9e8a50e1a68104aecac397858d92c072b2"
+version = "0.11.0"
+source = "git+https://github.com/Apagafuegos/oriel-core?tag=v0.11.0#383aabe11fa2f3596fcd7b172363d55fa6e2b7af"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -1761,8 +1761,8 @@ dependencies = [
 
 [[package]]
 name = "oriel-ipc-proto"
-version = "0.10.0"
-source = "git+https://github.com/Apagafuegos/oriel-core?rev=f3ea3e9#f3ea3e9e8a50e1a68104aecac397858d92c072b2"
+version = "0.11.0"
+source = "git+https://github.com/Apagafuegos/oriel-core?tag=v0.11.0#383aabe11fa2f3596fcd7b172363d55fa6e2b7af"
 dependencies = [
  "chacha20poly1305",
  "hkdf 0.13.0",

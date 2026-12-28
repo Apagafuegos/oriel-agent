@@ -26,10 +26,10 @@ hex = "0.4"
 http = "1"
 httparse = "1.10"
 ipnet = "2"
-oriel-agent-proto = { git = "https://github.com/Apagafuegos/oriel-core", rev = "f3ea3e9" }
-oriel-domain = { git = "https://github.com/Apagafuegos/oriel-core", rev = "f3ea3e9" }
-oriel-holder = { git = "https://github.com/Apagafuegos/oriel-core", rev = "f3ea3e9" }
-oriel-ipc-proto = { git = "https://github.com/Apagafuegos/oriel-core", rev = "f3ea3e9" }
+oriel-agent-proto = { git = "https://github.com/Apagafuegos/oriel-core", tag = "v0.11.0" }
+oriel-domain = { git = "https://github.com/Apagafuegos/oriel-core", tag = "v0.11.0" }
+oriel-holder = { git = "https://github.com/Apagafuegos/oriel-core", tag = "v0.11.0" }
+oriel-ipc-proto = { git = "https://github.com/Apagafuegos/oriel-core", tag = "v0.11.0" }
 rcgen = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
