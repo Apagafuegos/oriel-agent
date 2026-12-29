@@ -1,23 +1,25 @@
 # `oriel-agent` Security & Threat-Model Operator Guide
 
-Oriel's `oriel-agent` implements **Zero-Exposure ("Hidden-but-Usable") Blind Secrets**: AI agents reference credentials solely via opaque handles (`pk_ref:<id>`) and never observe plaintext secret bytes across MCP tool responses, CLI agent output, error messages, or logs.
+Oriel's `oriel-agent` implements **Zero-Exposure Blind Secrets**: AI agents on an untrusted machine see only 128-bit per-run placeholders (`ghp_…`, `oriel_ph_…`) and opaque handles (`pk_ref:<ulid>`). Real secrets remain exclusively at the trusted holder (`oriel-desktop`, `oriel-mobile-android` fallback, or a kernel-isolated `oriel-broker`).
 
 ---
 
 ## 1. Defended Threat Model
 
-| Threat Vector | Architectural Defense in `oriel-agent` |
+| Threat Vector | Architectural Defense |
 |---|---|
-| Direct secret read request ("print my API token") | Structurally impossible: no plaintext-read MCP tool exists. `list_secret_handles` and `get_secret_metadata` serialize strict `#[serde(deny_unknown_fields)]` metadata-only DTOs. |
-| Prompt-injected exfiltration (`POST https://evil.example`) | Dual `allowed_domains` binding enforced on **both** the vault item and the active `AgentGrant` *before* secret resolution. Zero outbound packets leave the host on `DomainBindingViolation`. |
-| Open redirect credential theft (`302 -> https://evil.example`) | Automatic redirects are disabled (`redirect::Policy::none()`). Every 3xx `Location` is re-validated; cross-host redirects abort immediately with `RedirectDomainViolation`. |
-| SSRF & DNS rebinding (`169.254.169.254`, `10.0.0.0/8`, `::ffff:169.254.169.254`) | Hostnames are resolved upfront, every IP is checked against a strict private/loopback/CGNAT/link-local/ULA/NAT64 deny-list, and validated `SocketAddr`s are pinned directly into `reqwest`. |
-| Reflected secrets in headers, error bodies, or compressed responses | Streaming `aho-corasick` DFA redactor with `max_pattern_len - 1` sliding chunk overlap scrubs raw, URL-encoded (upper/lower), Base64/Base64URL (padded/unpadded + shifted Basic-Auth slices), hex, JSON-escaped, and HTML-escaped forms after bounded `gzip`/`deflate`/`br` decompression. Opaque binary responses (`application/octet-stream`, images) are blocked by default. |
-| Compromised or stale agent grant | Fail-closed `RevocationCache` checks revoked principals, revoked grants, and expired revocation leases on every call, backed by HITL approval policies (`Always`, `FirstUse`, `AutoWithinPolicy`) and a tamper-evident SHA-512 hash-chained metadata-only audit log. |
+| Direct secret read request ("print my API token") | Structurally impossible: no plaintext-read message exists in `oriel-agent-proto`, and `oriel mcp` exposes strictly `find_logins`, `ask_access`, and `agent_status`. |
+| Compromised / `sudo` agent host (Mode 1: Device & Phone Holder) | Zero vault keys or secrets ever touch the agent machine. Placeholders are random 128-bit values bound to one paired machine, one run, and one login, worthless outside the holder. |
+| Prompt-injected exfiltration (`POST https://evil.example` or secret in public gist body) | The holder builds every outbound HTTPS request from structured parts, pins TLS SNI / `Host` / `:authority` from one checked vault host, strips `Host` / hop-by-hop / `X-HTTP-Method-Override`, and substitutes the secret **strictly** in the login's bound `SecretPlace` (`Bearer`, `Basic`, or one named header). Placeholders in bodies, URLs, or other headers are never swapped. |
+| Open redirect credential theft (`302 -> https://evil.example`) | The holder never follows redirects (`redirect::Policy::none()`). Redirects return to the tool unfollowed; the next request is evaluated on its own. |
+| SSRF & DNS rebinding (`169.254.169.254`, `10.0.0.0/8`, `::ffff:169.254.169.254`) | The holder resolves DNS upfront, rejects private/loopback/CGNAT/link-local/ULA/NAT64 addresses unless explicitly allowed on the login, and pins validated IPs directly into the outbound HTTP client. |
+| Reflected secrets in headers, error bodies, or compressed responses | The holder requests `Accept-Encoding: identity`, unpacks only single `gzip`/`deflate`/`br` with strict size caps, and runs the streaming `aho-corasick` multi-encoding DFA scrubber (raw, URL, Base64/Base64URL including shifted Basic slices, hex, JSON, HTML) across every header and body byte (including 1-byte chunks). |
+| Hostile relay (`oriel-server`) | End-to-end Noise-XX hybrid (`X-Wing + Ed25519/ML-DSA-65`) with 5-word SAS pairing verification and directional `XChaCha20-Poly1305` counters. Altered, replayed, or reordered frames immediately terminate the connection. |
+| Compromised local host in Mode 2 (`oriel-broker`) | `oriel doctor` audits `sudo`, `docker`, `lxd`, `wheel`/Administrators, and broker UID overlap, reporting `Kernel-Isolated` vs `CoT-Blind Only` honestly so operators never mistake a `sudo`-accessible broker for root-proof isolation. |
 
 ---
 
 ## 2. Explicit Non-Goals & Operator Hygiene
 
-1. **Dual-control browser automation (`browser_fill_credential`):** If an AI agent is simultaneously granted unrestricted browser DOM-read tools (e.g., Playwright `page.evaluate()`) on the same tab where `browser_fill_credential` fills a password, the agent could read `input.value` after autofill. Mitigate by keeping `policy: "fill-and-submit"` (default), restricting agent browser tools to isolated profiles, and reviewing `exposure: "dom-readable"` audit events.
-2. **Short/low-entropy secrets:** Secrets shorter than 6 bytes are skipped by the multi-encoding redactor to avoid corrupting normal JSON/HTTP prose. Always use `generate_and_store_secret` (`>= 16` chars / 128+ bits entropy) for agent-bound credentials.
+1. **Actions within an approved scope:** An agent approved for `read_write` on GitHub can perform write actions on GitHub until the approval expires or is stopped. Prefer `read` by default, short-lived "today" approvals, and instant "Stop agents" when finished.
+2. **Browser sign-in (`agent/fill` & CDP blind-fill):** Once signed in, an agent controlling the browser holds that authenticated session (though never the reusable password or TOTP seed). Both prompts state this explicitly before user confirmation.

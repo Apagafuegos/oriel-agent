@@ -1,26 +1,20 @@
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, process::ExitCode, sync::Arc};
 
+use async_trait::async_trait;
 use clap::{Parser, Subcommand, ValueEnum};
 use oriel_agent::{
-    browser_fill::UnconnectedBrowserBridge,
     doctor::run_doctor,
     errors::ActionableError,
-    handles::{InMemoryVaultBackend, VaultBackend},
-    mcp::BlindSecretsMcpServer,
-    policy::{
-        AgentGrant, AlwaysDenyBroker, ApprovalMode, AuditLog, GrantOperation, PolicyEngine,
-        RevocationCache,
-    },
+    mcp_v2::{AgentMcpBackend, AgentMcpServer},
     project::{PROJECT_FILE_NAME, ProjectConfig, ProjectLogin},
-    proxy::{HolderClient, LocalBaseUrlProxy, RunProxy},
+    proxy::{HolderClient, LocalBaseUrlProxy, RunProxy, merge_no_proxy},
     relay_client::{
-        AgentPairingState, RelayHolderClient, bootstrap_pairing_ticket, fetch_relay_ticket,
-        fetch_relay_ticket_from_state, http_to_ws_origin, pair_over_ws,
+        AgentPairingState, RelayClientError, bootstrap_pairing_ticket,
+        connect_holder_with_failover, fetch_relay_ticket, http_to_ws_origin, pair_over_ws,
     },
 };
-use oriel_agent_proto::{RunId, Want};
+use oriel_agent_proto::{GrantInfo, LoginName, Refusal, RunId, Want};
 use oriel_domain::{agent::AccessLevel, services::find_service_by_id};
-use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -58,7 +52,7 @@ enum Commands {
         #[arg(long, default_value = "Oriel Holder")]
         label: String,
     },
-    /// Show pairing status, holder reachability, and host isolation verdict
+    /// Show pairing status, holder configuration, and host isolation verdict
     Status {
         /// Optional UID of a local `oriel-broker` service process
         #[arg(long)]
@@ -105,65 +99,135 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Start the Zero-Exposure Blind Secrets MCP server
+    /// Start the 3-tool Zero-Exposure Blind Secrets MCP server (`find_logins`, `ask_access`, `agent_status`)
     Mcp {
         /// MCP transport mode
         #[arg(long, value_enum, default_value_t = McpTransport::Stdio)]
         transport: McpTransport,
 
-        /// Registered agent principal UUID
+        /// Optional relay WebSocket URL override
         #[arg(long)]
-        principal: Option<Uuid>,
-    },
-    /// List opaque secret handles (metadata only, zero secret values)
-    Handles {
-        /// Optional free-text search filter
-        #[arg(long)]
-        query: Option<String>,
+        relay_ws: Option<String>,
 
-        /// Optional allowed_domains filter
+        /// Optional UID of a local `oriel-broker` service process
         #[arg(long)]
-        domain: Option<String>,
+        broker_uid: Option<u32>,
     },
     /// Inspect configured MCP blind-secret tool schemas
     Tools,
 }
 
+struct LiveAgentMcpBackend {
+    relay_ws: Option<String>,
+}
+
+#[async_trait]
+impl AgentMcpBackend for LiveAgentMcpBackend {
+    async fn find_shared_logins(&self, query: &str) -> Result<Vec<LoginName>, String> {
+        let state = load_paired_state().map_err(|e| e.to_string())?;
+        let client = connect_holder_with_failover(&state, self.relay_ws.as_deref())
+            .await
+            .map_err(|err| format_connect_error(&state, &err))?;
+        client
+            .find(query.to_owned())
+            .await
+            .map_err(|err| format_holder_error("login", &err))
+    }
+
+    async fn ask_access(&self, wants: Vec<Want>, reason: String) -> Result<Vec<GrantInfo>, String> {
+        let state = load_paired_state().map_err(|e| e.to_string())?;
+        let client = connect_holder_with_failover(&state, self.relay_ws.as_deref())
+            .await
+            .map_err(|err| format_connect_error(&state, &err))?;
+        client
+            .ask(None, wants, reason)
+            .await
+            .map_err(|err| format_holder_error("login", &err))
+    }
+
+    async fn status(&self) -> (bool, Option<String>) {
+        let Ok(Some(state)) = AgentPairingState::load(&AgentPairingState::default_path()) else {
+            return (false, None);
+        };
+        if state.paired_holders.is_empty() {
+            return (false, None);
+        }
+        match connect_holder_with_failover(&state, self.relay_ws.as_deref()).await {
+            Ok(client) => (
+                true,
+                client
+                    .holder_label()
+                    .map(str::to_owned)
+                    .or_else(|| state.paired_holders.first().map(|h| h.label.clone())),
+            ),
+            Err(_) => (true, None),
+        }
+    }
+}
+
+fn load_paired_state() -> Result<AgentPairingState, ActionableError> {
+    let state_path = AgentPairingState::default_path();
+    let Ok(Some(state)) = AgentPairingState::load(&state_path) else {
+        return Err(ActionableError::NotPaired);
+    };
+    if state.paired_holders.is_empty() {
+        return Err(ActionableError::NotPaired);
+    }
+    Ok(state)
+}
+
+fn format_connect_error(state: &AgentPairingState, err: &RelayClientError) -> String {
+    let offline_holders = state
+        .paired_holders
+        .iter()
+        .map(|h| h.label.clone())
+        .collect();
+    format!(
+        "{}\n({err})",
+        ActionableError::NoHolderReachable { offline_holders }
+    )
+}
+
+fn format_holder_error(login: &str, err: &RelayClientError) -> String {
+    match err {
+        RelayClientError::Refused(Refusal::HolderLocked) => {
+            ActionableError::HolderLocked.to_string()
+        }
+        RelayClientError::Refused(Refusal::HolderStopped) => {
+            ActionableError::HolderStopped.to_string()
+        }
+        RelayClientError::Refused(Refusal::RateLimited) => ActionableError::RateLimited.to_string(),
+        RelayClientError::Refused(Refusal::DeniedByUser | Refusal::Unapproved) => {
+            ActionableError::ApprovalDenied {
+                login: login.to_owned(),
+            }
+            .to_string()
+        }
+        RelayClientError::Refused(Refusal::WaitingForUser) => ActionableError::ApprovalTimedOut {
+            login: login.to_owned(),
+        }
+        .to_string(),
+        RelayClientError::Refused(Refusal::HostNotAllowed { host }) => {
+            ActionableError::HostNotAllowed {
+                login: login.to_owned(),
+                host: host.clone(),
+            }
+            .to_string()
+        }
+        RelayClientError::Refused(Refusal::AccessLevelInsufficient { required }) => {
+            ActionableError::AccessInsufficient {
+                login: login.to_owned(),
+                required: format!("{required:?}"),
+            }
+            .to_string()
+        }
+        other => format!("holder request failed: {other}"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-
-    let principal_id = match &cli.command {
-        Commands::Mcp { principal, .. } => principal.unwrap_or_else(Uuid::new_v4),
-        _ => Uuid::new_v4(),
-    };
-
-    // Fail-closed default grant when no holder session is attached.
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let grant = AgentGrant {
-        grant_id: Uuid::new_v4(),
-        principal_id,
-        allowed_handles: Vec::new(),
-        allowed_domains: Vec::new(),
-        allowed_binaries: Vec::new(),
-        operations: vec![GrantOperation::List],
-        approval_mode: ApprovalMode::Always,
-        expires_at_ms: now_ms + 3_600_000,
-        max_uses: None,
-    };
-
-    let vault = Arc::new(InMemoryVaultBackend::new());
-    let policy = PolicyEngine::new(
-        grant,
-        RevocationCache::with_lease(now_ms + 3_600_000),
-        Arc::new(AlwaysDenyBroker),
-        AuditLog::new(),
-    );
-    let server = BlindSecretsMcpServer::new(
-        Arc::clone(&vault) as Arc<dyn VaultBackend>,
-        policy,
-        Arc::new(UnconnectedBrowserBridge),
-    );
 
     match cli.command {
         Commands::Link {
@@ -281,11 +345,28 @@ async fn main() -> ExitCode {
             println!("Oriel Agent Status");
             let state_path = AgentPairingState::default_path();
             if let Ok(Some(state)) = AgentPairingState::load(&state_path) {
+                let names: Vec<&str> = state
+                    .paired_holders
+                    .iter()
+                    .map(|h| h.label.as_str())
+                    .collect();
+                let list = if names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", names.join(", "))
+                };
                 println!(
-                    "Paired holders: {} (server: {})",
+                    "Paired holders: {}{list} (server: {})",
                     state.paired_holders.len(),
                     state.server_url.as_deref().unwrap_or("not set")
                 );
+                if let Some(sock) = std::env::var("ORIEL_BROKER_SOCKET")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(state.broker_socket.clone())
+                {
+                    println!("Local broker socket: {sock}");
+                }
                 let relay_auth = if state.relay_tokens().is_empty() {
                     "manual (set ORIEL_ACCESS_TOKEN or re-run `oriel link`)"
                 } else {
@@ -375,7 +456,8 @@ async fn main() -> ExitCode {
             args,
         } => run_command_with_holder(relay_ws, program, args).await,
         Commands::Tools => {
-            match serde_json::to_string_pretty(&server.tool_definitions()) {
+            let mcp = AgentMcpServer::new(Arc::new(LiveAgentMcpBackend { relay_ws: None }), None);
+            match serde_json::to_string_pretty(&mcp.tool_definitions()) {
                 Ok(text) => println!("{text}"),
                 Err(err) => {
                     eprintln!("failed to serialize tool schema: {err}");
@@ -384,32 +466,13 @@ async fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Handles { query, domain } => {
-            match vault
-                .list_handles(query.as_deref(), domain.as_deref())
-                .await
-            {
-                Ok(handles) => match serde_json::to_string_pretty(&handles) {
-                    Ok(text) => {
-                        println!("{text}");
-                        ExitCode::SUCCESS
-                    }
-                    Err(err) => {
-                        eprintln!("failed to serialize handles: {err}");
-                        ExitCode::FAILURE
-                    }
-                },
-                Err(err) => {
-                    eprintln!("handles error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
         Commands::Mcp {
             transport: McpTransport::Stdio,
-            ..
+            relay_ws,
+            broker_uid,
         } => {
-            if let Err(err) = server.serve_stdio().await {
+            let mcp = AgentMcpServer::new(Arc::new(LiveAgentMcpBackend { relay_ws }), broker_uid);
+            if let Err(err) = mcp.serve_stdio().await {
                 eprintln!("oriel mcp stdio error: {err}");
                 return ExitCode::FAILURE;
             }
@@ -432,79 +495,21 @@ async fn run_command_with_holder(
         .as_ref()
         .is_some_and(|cfg| !cfg.logins.is_empty());
 
-    let ws_url = match relay_ws.or_else(|| std::env::var("ORIEL_RELAY_WS").ok()) {
-        Some(url) => Some(url),
-        None => {
-            if let Ok(Some(st)) = AgentPairingState::load(&AgentPairingState::default_path())
-                && let Some(srv_url) = st.server_url.as_deref()
-            {
-                let ticket = match std::env::var("ORIEL_RELAY_TICKET").ok() {
-                    Some(t) => Some(t),
-                    None => match std::env::var("ORIEL_ACCESS_TOKEN").ok() {
-                        Some(tok) => fetch_relay_ticket(srv_url, &tok).await.ok(),
-                        None => fetch_relay_ticket_from_state(&st).await,
-                    },
-                };
-                ticket.map(|t| {
-                    format!(
-                        "{}/api/v1/relay/ws?ticket={t}&role=agent",
-                        http_to_ws_origin(srv_url)
-                    )
-                })
-            } else {
-                None
+    let state = match load_paired_state() {
+        Ok(st) => st,
+        Err(err) => {
+            if !needs_holder && relay_ws.is_none() && std::env::var("ORIEL_RELAY_WS").is_err() {
+                return exec_direct(&program, &args).await;
             }
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
         }
     };
-    if !needs_holder && ws_url.is_none() {
-        return exec_direct(&program, &args).await;
-    }
 
-    let state_path = AgentPairingState::default_path();
-    let Ok(Some(state)) = AgentPairingState::load(&state_path) else {
-        eprintln!("{}", ActionableError::NotPaired);
-        return ExitCode::FAILURE;
-    };
-    let pinned: Vec<_> = state
-        .paired_holders
-        .iter()
-        .filter_map(|h| h.public_identity().ok())
-        .collect();
-    if pinned.is_empty() {
-        eprintln!("{}", ActionableError::NotPaired);
-        return ExitCode::FAILURE;
-    }
-    let Some(ws_url) = ws_url else {
-        eprintln!(
-            "{}",
-            ActionableError::NoHolderReachable {
-                offline_holders: state
-                    .paired_holders
-                    .iter()
-                    .map(|h| h.label.clone())
-                    .collect(),
-            }
-        );
-        return ExitCode::FAILURE;
-    };
-    let Ok(identity) = state.identity() else {
-        eprintln!("{}", ActionableError::NotPaired);
-        return ExitCode::FAILURE;
-    };
-
-    let holder = match RelayHolderClient::connect_ws(&ws_url, &identity, &pinned).await {
+    let holder = match connect_holder_with_failover(&state, relay_ws.as_deref()).await {
         Ok(client) => Arc::new(client),
         Err(err) => {
-            eprintln!(
-                "{}\n({err})",
-                ActionableError::NoHolderReachable {
-                    offline_holders: state
-                        .paired_holders
-                        .iter()
-                        .map(|h| h.label.clone())
-                        .collect(),
-                }
-            );
+            eprintln!("{}", format_connect_error(&state, &err));
             return ExitCode::FAILURE;
         }
     };
@@ -515,40 +520,83 @@ async fn run_command_with_holder(
         return ExitCode::FAILURE;
     }
 
-    let mut grants = holder
-        .begin(run_id, format!("oriel run {program}"))
-        .await
-        .unwrap_or_default();
+    let mut grants = match holder.begin(run_id, format!("oriel run {program}")).await {
+        Ok(existing) => existing,
+        Err(err) => {
+            let _ = holder.end_run(run_id).await;
+            eprintln!("{}", format_holder_error("login", &err));
+            return ExitCode::FAILURE;
+        }
+    };
 
-    if grants.is_empty()
-        && let Some(cfg) = &project_cfg
+    let mut handle_extra_envs: HashMap<String, Vec<String>> = HashMap::new();
+
+    if let Some(cfg) = &project_cfg
         && !cfg.logins.is_empty()
     {
-        let found = holder.find(String::new()).await.unwrap_or_default();
-        let mut wants = Vec::new();
+        let found = match holder.find(String::new()).await {
+            Ok(list) => list,
+            Err(err) => {
+                let _ = holder.end_run(run_id).await;
+                eprintln!("{}", format_holder_error("login", &err));
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let mut missing_wants = Vec::new();
         for want_login in &cfg.logins {
             if let Some(matched) = found
                 .iter()
                 .find(|f| f.name.eq_ignore_ascii_case(&want_login.name))
             {
-                let access = if want_login.access == "read_write" {
+                if !want_login.env_vars.is_empty() {
+                    handle_extra_envs.insert(
+                        matched.handle.as_str().to_owned(),
+                        want_login.env_vars.clone(),
+                    );
+                }
+                let wanted_access = if want_login.access == "read_write" {
                     AccessLevel::ReadWrite
                 } else {
                     AccessLevel::Read
                 };
-                wants.push(Want {
-                    handle: matched.handle.clone(),
-                    access,
-                    host_hint: matched.hosts.first().cloned(),
-                });
+                let already_satisfied = grants
+                    .iter()
+                    .any(|g| g.handle == matched.handle && g.access.allows(wanted_access));
+                if !already_satisfied {
+                    missing_wants.push(Want {
+                        handle: matched.handle.clone(),
+                        access: wanted_access,
+                        host_hint: matched.hosts.first().cloned(),
+                    });
+                }
             }
         }
-        if !wants.is_empty()
-            && let Ok(approved) = holder
-                .ask(Some(run_id), wants, format!("oriel run {program}"))
+
+        if !missing_wants.is_empty() {
+            match holder
+                .ask(Some(run_id), missing_wants, format!("oriel run {program}"))
                 .await
-        {
-            grants = approved;
+            {
+                Ok(approved) => {
+                    for g in approved {
+                        if let Some(existing) = grants.iter_mut().find(|e| e.handle == g.handle) {
+                            *existing = g;
+                        } else {
+                            grants.push(g);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let login_label = cfg
+                        .logins
+                        .first()
+                        .map_or_else(|| "login".to_owned(), |l| l.name.clone());
+                    let _ = holder.end_run(run_id).await;
+                    eprintln!("{}", format_holder_error(&login_label, &err));
+                    return ExitCode::FAILURE;
+                }
+            }
         }
     }
 
@@ -570,10 +618,12 @@ async fn run_command_with_holder(
         .iter()
         .flat_map(|g| g.hosts.iter().cloned())
         .collect();
+    let run_placeholders: Vec<String> = grants.iter().map(|g| g.placeholder.clone()).collect();
 
-    let proxy = match RunProxy::start(
+    let proxy = match RunProxy::start_with_placeholders(
         run_id,
         approved_hosts,
+        run_placeholders,
         Arc::clone(&holder) as Arc<dyn HolderClient>,
     )
     .await
@@ -594,6 +644,13 @@ async fn run_command_with_holder(
         return ExitCode::FAILURE;
     }
 
+    let merged_no_proxy = merge_no_proxy(
+        std::env::var("NO_PROXY")
+            .ok()
+            .or_else(|| std::env::var("no_proxy").ok())
+            .as_deref(),
+    );
+
     let mut base_url_proxies = Vec::new();
     let mut cmd = tokio::process::Command::new(&program);
     cmd.args(&args)
@@ -602,31 +659,13 @@ async fn run_command_with_holder(
         .env("ALL_PROXY", proxy.proxy_url())
         .env("http_proxy", proxy.proxy_url())
         .env("https_proxy", proxy.proxy_url())
+        .env("NO_PROXY", &merged_no_proxy)
+        .env("no_proxy", &merged_no_proxy)
         .env("SSL_CERT_FILE", &ca_path)
         .env("NODE_EXTRA_CA_CERTS", &ca_path)
         .env("REQUESTS_CA_BUNDLE", &ca_path)
         .env("CURL_CA_BUNDLE", &ca_path)
         .env("GIT_SSL_CAINFO", &ca_path);
-
-    let mut handle_extra_envs: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    if let Some(cfg) = &project_cfg
-        && !cfg.logins.is_empty()
-        && let Ok(found) = holder.find(String::new()).await
-    {
-        for want_login in &cfg.logins {
-            if let Some(matched) = found
-                .iter()
-                .find(|f| f.name.eq_ignore_ascii_case(&want_login.name))
-                && !want_login.env_vars.is_empty()
-            {
-                handle_extra_envs.insert(
-                    matched.handle.as_str().to_owned(),
-                    want_login.env_vars.clone(),
-                );
-            }
-        }
-    }
 
     for grant in &grants {
         for var in &grant.env_vars {
