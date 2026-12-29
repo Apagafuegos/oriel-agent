@@ -14,6 +14,7 @@ use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use oriel_agent_proto::{Refusal, RequestHead, ResponseHead, RunId};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -27,6 +28,25 @@ use crate::ca::RunCa;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Merge loopback bypass entries (`127.0.0.1`, `localhost`, `::1`) into an existing
+/// `NO_PROXY` / `no_proxy` string without duplicating entries.
+#[must_use]
+pub fn merge_no_proxy(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for required in ["127.0.0.1", "localhost", "::1"] {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(required)) {
+            entries.push(required.to_owned());
+        }
+    }
+    entries.join(",")
+}
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -62,9 +82,39 @@ pub struct RunProxy {
 
 impl RunProxy {
     /// Start a loopback proxy authenticating callers with a fresh 128-bit password.
+    ///
+    /// All requests to `approved_hosts` are forwarded to `holder`.
     pub async fn start(
         run_id: RunId,
         approved_hosts: Vec<String>,
+        holder: Arc<dyn HolderClient>,
+    ) -> Result<Self, ProxyError> {
+        Self::start_with_options(run_id, approved_hosts, Vec::new(), None, holder).await
+    }
+
+    /// Start a loopback proxy with the active run's placeholder list.
+    ///
+    /// Requests to `approved_hosts` carrying any run placeholder in their headers
+    /// (including Base64-encoded `Basic` auth) route strictly through `holder`.
+    /// Unauthenticated requests to an approved host (e.g. Git's initial `401`
+    /// negotiation or public API calls carrying zero placeholders) pass directly
+    /// over TLS from this machine with zero secrets involved.
+    pub async fn start_with_placeholders(
+        run_id: RunId,
+        approved_hosts: Vec<String>,
+        run_placeholders: Vec<String>,
+        holder: Arc<dyn HolderClient>,
+    ) -> Result<Self, ProxyError> {
+        Self::start_with_options(run_id, approved_hosts, run_placeholders, None, holder).await
+    }
+
+    /// Start a loopback proxy with explicit run placeholders and an optional custom
+    /// `reqwest::Client` for direct unauthenticated pass-through (used in tests).
+    pub async fn start_with_options(
+        run_id: RunId,
+        approved_hosts: Vec<String>,
+        run_placeholders: Vec<String>,
+        direct_client: Option<reqwest::Client>,
         holder: Arc<dyn HolderClient>,
     ) -> Result<Self, ProxyError> {
         let mut pw_bytes = [0u8; 16];
@@ -82,6 +132,13 @@ impl RunProxy {
                 .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
                 .collect(),
         );
+        let placeholders = Arc::new(run_placeholders);
+        let direct = direct_client.unwrap_or_else(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default()
+        });
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -91,10 +148,22 @@ impl RunProxy {
             while let Ok((stream, _)) = listener.accept().await {
                 let expected = expected_auth.clone();
                 let hosts = Arc::clone(&hosts);
+                let placeholders = Arc::clone(&placeholders);
                 let ca = Arc::clone(&ca_clone);
+                let direct = direct.clone();
                 let holder = Arc::clone(&holder);
                 tokio::spawn(async move {
-                    let _ = handle_proxy_conn(stream, run_id, &expected, &hosts, &ca, holder).await;
+                    let _ = handle_proxy_conn(
+                        stream,
+                        run_id,
+                        &expected,
+                        &hosts,
+                        &placeholders,
+                        &ca,
+                        &direct,
+                        holder,
+                    )
+                    .await;
                 });
             }
         });
@@ -176,26 +245,29 @@ impl LocalBaseUrlProxy {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_proxy_conn(
     mut client: TcpStream,
     run_id: RunId,
     expected_proxy_auth: &str,
     approved_hosts: &BTreeSet<String>,
+    run_placeholders: &[String],
     ca: &RunCa,
+    direct: &reqwest::Client,
     holder: Arc<dyn HolderClient>,
 ) -> std::io::Result<()> {
     let raw_head = read_http_head(&mut client).await?;
     let mut headers_buf = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers_buf);
-    match req.parse(&raw_head) {
-        Ok(httparse::Status::Complete(_)) => {}
+    let header_end = match req.parse(&raw_head) {
+        Ok(httparse::Status::Complete(n)) => n,
         _ => {
             client
                 .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
                 .await?;
             return Ok(());
         }
-    }
+    };
 
     // Verify per-run proxy password in constant time.
     let provided_auth = req
@@ -222,14 +294,100 @@ async fn handle_proxy_conn(
         return Ok(());
     }
 
-    let method = req.method.unwrap_or("");
-    let target = req.path.unwrap_or("");
+    let method = req.method.unwrap_or("").to_owned();
+    let target = req.path.unwrap_or("").to_owned();
 
     if !method.eq_ignore_ascii_case("CONNECT") {
-        client
-            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-        return Ok(());
+        // Plain HTTP proxy request (`GET http://example.com/... HTTP/1.1`).
+        let Ok(url) = url::Url::parse(&target) else {
+            client
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Ok(());
+        };
+        if url.scheme() != "http" {
+            client
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Ok(());
+        }
+        let Some(raw_host) = url.host_str() else {
+            client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await?;
+            return Ok(());
+        };
+        let host = raw_host
+            .trim_matches(|c| c == '[' || c == ']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if is_approved_host(&host, approved_hosts) {
+            let msg = "Oriel refused plaintext HTTP to an approved login host; use HTTPS.\n";
+            let raw = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                msg.len()
+            );
+            client.write_all(raw.as_bytes()).await?;
+            client.flush().await?;
+            return Ok(());
+        }
+
+        // Read optional body and forward plain HTTP directly to unapproved host.
+        let mut headers = Vec::new();
+        let mut content_length: usize = 0;
+        let mut chunked = false;
+        let mut expect_continue = false;
+        for h in req.headers.iter() {
+            let val = String::from_utf8_lossy(h.value).into_owned();
+            if h.name.eq_ignore_ascii_case("content-length") {
+                content_length = val.trim().parse::<usize>().unwrap_or(0);
+            }
+            if h.name.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+            if h.name.eq_ignore_ascii_case("expect")
+                && val.to_ascii_lowercase().contains("100-continue")
+            {
+                expect_continue = true;
+                continue;
+            }
+            if h.name.to_ascii_lowercase().starts_with("proxy-") {
+                continue;
+            }
+            headers.push((h.name.to_owned(), val));
+        }
+        if expect_continue {
+            client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+            client.flush().await?;
+        }
+        let mut body = raw_head[header_end..].to_vec();
+        let mut tmp = [0u8; 4096];
+        if chunked {
+            body = read_chunked_body(&mut client, body).await?;
+        } else if content_length > 0 {
+            if content_length > MAX_BODY_BYTES {
+                return Ok(());
+            }
+            while body.len() < content_length {
+                let n = client.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(content_length);
+        }
+        let head = RequestHead {
+            method,
+            host,
+            port: url.port_or_known_default().unwrap_or(80),
+            path: url[url::Position::BeforePath..].to_owned(),
+            headers,
+            has_body: !body.is_empty(),
+        };
+        return forward_direct_http1(&mut client, direct, "http", &head, body).await;
     }
 
     let Some((raw_host, port_str)) = target.rsplit_once(':') else {
@@ -276,7 +434,16 @@ async fn handle_proxy_conn(
         return Ok(());
     };
 
-    serve_http1_via_holder(&mut tls_stream, run_id, &host, port, holder).await
+    serve_http1_with_passthrough(
+        &mut tls_stream,
+        run_id,
+        &host,
+        port,
+        run_placeholders,
+        direct,
+        holder,
+    )
+    .await
 }
 
 fn is_approved_host(host: &str, approved: &BTreeSet<String>) -> bool {
@@ -291,6 +458,48 @@ fn is_approved_host(host: &str, approved: &BTreeSet<String>) -> bool {
     })
 }
 
+fn request_has_run_placeholder(head: &RequestHead, placeholders: &[String]) -> bool {
+    if placeholders.is_empty() {
+        return true;
+    }
+    head.headers.iter().any(|(name, value)| {
+        if placeholders.iter().any(|p| value.contains(p)) {
+            return true;
+        }
+        if name.eq_ignore_ascii_case("authorization")
+            && let Some(b64) = value
+                .trim()
+                .strip_prefix("Basic ")
+                .or_else(|| value.trim().strip_prefix("basic "))
+            && let Ok(decoded) = STANDARD.decode(b64.trim())
+            && let Ok(text) = std::str::from_utf8(&decoded)
+        {
+            return placeholders.iter().any(|p| text.contains(p));
+        }
+        false
+    })
+}
+
+async fn serve_http1_with_passthrough<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    run_id: RunId,
+    host: &str,
+    port: u16,
+    run_placeholders: &[String],
+    direct: &reqwest::Client,
+    holder: Arc<dyn HolderClient>,
+) -> std::io::Result<()> {
+    let Some((head, body)) = read_structured_http1_request(stream, host, port).await? else {
+        return Ok(());
+    };
+
+    if !request_has_run_placeholder(&head, run_placeholders) {
+        return forward_direct_http1(stream, direct, "https", &head, body).await;
+    }
+
+    dispatch_via_holder(stream, run_id, head, body, holder).await
+}
+
 async fn serve_http1_via_holder<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     run_id: RunId,
@@ -302,6 +511,16 @@ async fn serve_http1_via_holder<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     };
 
+    dispatch_via_holder(stream, run_id, head, body, holder).await
+}
+
+async fn dispatch_via_holder<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    run_id: RunId,
+    head: RequestHead,
+    body: Vec<u8>,
+    holder: Arc<dyn HolderClient>,
+) -> std::io::Result<()> {
     match holder.execute_request(run_id, head, body).await {
         Ok((resp_head, resp_body)) => {
             write_http1_response(stream, &resp_head, &resp_body).await?;
@@ -329,6 +548,80 @@ async fn serve_http1_via_holder<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn forward_direct_http1<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    direct: &reqwest::Client,
+    scheme: &str,
+    head: &RequestHead,
+    body: Vec<u8>,
+) -> std::io::Result<()> {
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let url = if head.port == default_port {
+        format!("{scheme}://{}{}", head.host, head.path)
+    } else {
+        format!("{scheme}://{}:{}{}", head.host, head.port, head.path)
+    };
+    let Ok(method) = Method::from_bytes(head.method.as_bytes()) else {
+        stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        return Ok(());
+    };
+    let mut req_headers = HeaderMap::new();
+    for (k, v) in &head.headers {
+        let lower = k.to_ascii_lowercase();
+        if lower == "host"
+            || lower == "connection"
+            || lower == "keep-alive"
+            || lower == "transfer-encoding"
+            || lower == "content-length"
+            || lower.starts_with("proxy-")
+        {
+            continue;
+        }
+        if let (Ok(hk), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            req_headers.append(hk, hv);
+        }
+    }
+    let resp = match direct
+        .request(method, &url)
+        .headers(req_headers)
+        .body(body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let msg = format!("Oriel direct upstream request failed: {err}\n");
+            let raw = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}",
+                msg.len()
+            );
+            stream.write_all(raw.as_bytes()).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+    };
+    let status = resp.status().as_u16();
+    let resp_headers: Vec<(String, String)> = resp
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+        .collect();
+    let resp_body = resp.bytes().await.unwrap_or_default();
+    let resp_head = ResponseHead {
+        status,
+        headers: resp_headers,
+        has_body: !resp_body.is_empty(),
+    };
+    write_http1_response(stream, &resp_head, &resp_body).await
+}
+
 async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
@@ -353,7 +646,7 @@ async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result
     }
 }
 
-async fn read_structured_http1_request<S: AsyncRead + Unpin>(
+async fn read_structured_http1_request<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     host: &str,
     port: u16,
@@ -384,6 +677,7 @@ async fn read_structured_http1_request<S: AsyncRead + Unpin>(
     let mut headers = Vec::new();
     let mut content_length: usize = 0;
     let mut chunked = false;
+    let mut expect_continue = false;
 
     match req.parse(&buf[..header_end]) {
         Ok(httparse::Status::Complete(_)) => {
@@ -399,6 +693,12 @@ async fn read_structured_http1_request<S: AsyncRead + Unpin>(
                 {
                     chunked = true;
                 }
+                if h.name.eq_ignore_ascii_case("expect")
+                    && val.to_ascii_lowercase().contains("100-continue")
+                {
+                    expect_continue = true;
+                    continue;
+                }
                 headers.push((h.name.to_owned(), val));
             }
         }
@@ -408,6 +708,11 @@ async fn read_structured_http1_request<S: AsyncRead + Unpin>(
                 "invalid HTTP/1.1 request",
             ));
         }
+    }
+
+    if expect_continue {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        stream.flush().await?;
     }
 
     let mut body = buf[header_end..].to_vec();

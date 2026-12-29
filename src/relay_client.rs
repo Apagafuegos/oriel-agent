@@ -11,6 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -25,10 +26,22 @@ use oriel_ipc_proto::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::proxy::HolderClient;
+
+/// Maximum time to reach and complete Noise+Hello handshake with a holder over the relay (spec: 5 s).
+pub const HOLDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time to reach a local isolated broker over kernel IPC before failing over to relay.
+pub const BROKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Maximum length-prefixed binary frame on a local broker Unix socket (matches relay 128 KiB cap).
+#[cfg(unix)]
+const MAX_UNIX_FRAME_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Error)]
 pub enum RelayClientError {
@@ -46,6 +59,9 @@ pub enum RelayClientError {
 
     #[error("websocket error: {0}")]
     Ws(String),
+
+    #[error("timed out waiting for a reachable holder (5s)")]
+    Timeout,
 
     #[error("holder rejected handshake or closed connection")]
     Closed,
@@ -98,7 +114,9 @@ impl AgentPairingState {
         {
             return PathBuf::from(xdg).join("oriel").join("agent.json");
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".to_owned());
         PathBuf::from(home)
             .join(".config")
             .join("oriel")
@@ -393,14 +411,34 @@ struct ActiveSession {
     next_stream: AtomicU32,
 }
 
-/// Live encrypted session to a paired holder over `/api/v1/relay/ws`.
+/// Live encrypted session to a paired holder (local isolated broker or `/api/v1/relay/ws`).
 pub struct RelayHolderClient {
     session: Arc<ActiveSession>,
+    peer_id: PeerIdentityPublic,
+    holder_label: Option<String>,
 }
 
 impl RelayHolderClient {
+    /// Human label of the paired holder that answered this session, if known.
+    #[must_use]
+    pub fn holder_label(&self) -> Option<&str> {
+        self.holder_label.as_deref()
+    }
+
+    /// Pinned public identity of the holder that answered this session.
+    #[must_use]
+    pub fn peer_identity(&self) -> &PeerIdentityPublic {
+        &self.peer_id
+    }
+
+    fn with_label(mut self, label: Option<String>) -> Self {
+        self.holder_label = label;
+        self
+    }
+
     /// Connect to `ws_url`, perform Noise-XX handshake verifying the responder's
-    /// static public key strictly against `pinned_holders`, and exchange `Hello`.
+    /// static public key strictly against `pinned_holders`, and exchange `Hello`,
+    /// bounded by [`HOLDER_CONNECT_TIMEOUT`] (5 seconds).
     pub async fn connect_ws(
         ws_url: &str,
         identity: &BridgeIdentity,
@@ -410,6 +448,19 @@ impl RelayHolderClient {
             return Err(RelayClientError::NotPaired);
         }
 
+        tokio::time::timeout(
+            HOLDER_CONNECT_TIMEOUT,
+            Self::connect_ws_inner(ws_url, identity, pinned_holders),
+        )
+        .await
+        .map_err(|_| RelayClientError::Timeout)?
+    }
+
+    async fn connect_ws_inner(
+        ws_url: &str,
+        identity: &BridgeIdentity,
+        pinned_holders: &[PeerIdentityPublic],
+    ) -> Result<Self, RelayClientError> {
         let (mut ws, _) = connect_async(ws_url)
             .await
             .map_err(|e| RelayClientError::Ws(e.to_string()))?;
@@ -448,12 +499,69 @@ impl RelayHolderClient {
         Ok(Self::spawn_io(ws, transport))
     }
 
+    /// Connect to a local isolated broker (`oriel-broker`) over a Unix domain socket
+    /// using 4-byte length-prefixed Noise-XX frames, bounded by [`BROKER_CONNECT_TIMEOUT`].
+    #[cfg(unix)]
+    pub async fn connect_unix(
+        socket_path: &Path,
+        identity: &BridgeIdentity,
+        pinned_holders: &[PeerIdentityPublic],
+    ) -> Result<Self, RelayClientError> {
+        if pinned_holders.is_empty() {
+            return Err(RelayClientError::NotPaired);
+        }
+
+        tokio::time::timeout(
+            BROKER_CONNECT_TIMEOUT,
+            Self::connect_unix_inner(socket_path, identity, pinned_holders),
+        )
+        .await
+        .map_err(|_| RelayClientError::Timeout)?
+    }
+
+    #[cfg(unix)]
+    async fn connect_unix_inner(
+        socket_path: &Path,
+        identity: &BridgeIdentity,
+        pinned_holders: &[PeerIdentityPublic],
+    ) -> Result<Self, RelayClientError> {
+        let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
+
+        let (init_state, msg1) = initiator_start(identity)?;
+        write_len_frame(&mut stream, &msg1).await?;
+
+        let msg2 = read_len_frame(&mut stream).await?;
+        let (mut transport, msg3) = initiator_finish(init_state, identity, &msg2, None)?;
+        if !pinned_holders.iter().any(|p| p == transport.peer_id()) {
+            return Err(RelayClientError::Ipc(
+                oriel_ipc_proto::IpcError::UntrustedPeer,
+            ));
+        }
+
+        write_len_frame(&mut stream, &msg3).await?;
+
+        let hello = encode_to_holder(&ToHolder::Hello {
+            version: AGENT_PROTO_VERSION,
+        })?;
+        write_len_frame(&mut stream, &transport.seal(&hello)?).await?;
+
+        let reply_ct = read_len_frame(&mut stream).await?;
+        let reply_pt = transport.open(&reply_ct)?;
+        match decode_to_agent(&reply_pt)? {
+            ToAgent::Hello { .. } => {}
+            _ => return Err(RelayClientError::Closed),
+        }
+
+        Ok(Self::spawn_unix_io(stream, transport))
+    }
+
     fn spawn_io(
         ws: tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
         transport: NoiseTransport,
     ) -> Self {
+        let peer_id = transport.peer_id().clone();
         let (mut ws_sink, mut ws_stream) = ws.split();
         let transport = Arc::new(Mutex::new(transport));
         let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<OutboundFrame>(64);
@@ -491,85 +599,13 @@ impl RelayHolderClient {
                     Message::Ping(_) | Message::Pong(_) => continue,
                     _ => break,
                 };
-                let pt = {
-                    let mut guard = read_transport.lock().await;
-                    guard.open(&ct)
-                };
-                let Ok(pt) = pt else {
+                if !dispatch_incoming_frame(&read_transport, &read_control, &read_streams, &ct)
+                    .await
+                {
                     break;
-                };
-                let Ok(msg) = decode_to_agent(&pt) else {
-                    break;
-                };
-
-                match msg {
-                    ToAgent::Found { id, .. }
-                    | ToAgent::Answered { id, .. }
-                    | ToAgent::Signed { id, .. }
-                    | ToAgent::Minted { id, .. }
-                    | ToAgent::BrowserFilled { id, .. } => {
-                        if let Some(tx) = read_control.lock().await.remove(&id) {
-                            let _ = tx.send(Ok(msg));
-                        }
-                    }
-                    ToAgent::Reset { stream, why } => {
-                        if let Some(mut entry) = read_streams.lock().await.remove(&stream)
-                            && let Some(tx) = entry.done.take()
-                        {
-                            let _ = tx.send(Err(why));
-                        } else if let Some(tx) =
-                            read_control.lock().await.remove(&u64::from(stream))
-                        {
-                            let _ = tx.send(Err(why));
-                        }
-                    }
-                    ToAgent::Response { stream, head } => {
-                        let has_body = head.has_body;
-                        let mut streams = read_streams.lock().await;
-                        if let Some(entry) = streams.get_mut(&stream) {
-                            entry.head = Some(head);
-                            if !has_body
-                                && let Some(mut finished) = streams.remove(&stream)
-                                && let (Some(h), Some(tx)) =
-                                    (finished.head.take(), finished.done.take())
-                            {
-                                let _ = tx.send(Ok((h, finished.body)));
-                            }
-                        }
-                    }
-                    ToAgent::Data {
-                        stream,
-                        bytes,
-                        last,
-                    } => {
-                        let mut streams = read_streams.lock().await;
-                        if let Some(entry) = streams.get_mut(&stream) {
-                            entry.body.extend_from_slice(&bytes);
-                            if last
-                                && let Some(mut finished) = streams.remove(&stream)
-                                && let (Some(h), Some(tx)) =
-                                    (finished.head.take(), finished.done.take())
-                            {
-                                let _ = tx.send(Ok((h, finished.body)));
-                            }
-                        }
-                    }
-                    ToAgent::Stopped => {
-                        let mut controls = read_control.lock().await;
-                        for (_, tx) in controls.drain() {
-                            let _ = tx.send(Err(Refusal::HolderStopped));
-                        }
-                        let mut streams = read_streams.lock().await;
-                        for (_, mut p) in streams.drain() {
-                            if let Some(tx) = p.done.take() {
-                                let _ = tx.send(Err(Refusal::HolderStopped));
-                            }
-                        }
-                        break;
-                    }
-                    ToAgent::Hello { .. } | ToAgent::Credit { .. } => {}
                 }
             }
+            fail_all_waiters(&read_control, &read_streams).await;
         });
 
         Self {
@@ -580,6 +616,65 @@ impl RelayHolderClient {
                 next_id: AtomicU64::new(1),
                 next_stream: AtomicU32::new(1),
             }),
+            peer_id,
+            holder_label: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_unix_io(stream: tokio::net::UnixStream, transport: NoiseTransport) -> Self {
+        let peer_id = transport.peer_id().clone();
+        let (mut rd, mut wr) = stream.into_split();
+        let transport = Arc::new(Mutex::new(transport));
+        let (send_tx, mut send_rx) = tokio::sync::mpsc::channel::<OutboundFrame>(64);
+        let pending_control: ControlWaiters = Arc::new(Mutex::new(HashMap::new()));
+        let pending_streams: Arc<Mutex<HashMap<u32, PendingHttpStream>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let write_transport = Arc::clone(&transport);
+        tokio::spawn(async move {
+            while let Some((plaintext, flushed)) = send_rx.recv().await {
+                let sealed = {
+                    let mut guard = write_transport.lock().await;
+                    guard.seal(&plaintext)
+                };
+                let Ok(ct) = sealed else {
+                    break;
+                };
+                if write_len_frame(&mut wr, &ct).await.is_err() {
+                    break;
+                }
+                if let Some(ack) = flushed {
+                    let _ = wr.flush().await;
+                    let _ = ack.send(());
+                }
+            }
+        });
+
+        let read_transport = Arc::clone(&transport);
+        let read_control = Arc::clone(&pending_control);
+        let read_streams = Arc::clone(&pending_streams);
+        tokio::spawn(async move {
+            while let Ok(ct) = read_len_frame(&mut rd).await {
+                if !dispatch_incoming_frame(&read_transport, &read_control, &read_streams, &ct)
+                    .await
+                {
+                    break;
+                }
+            }
+            fail_all_waiters(&read_control, &read_streams).await;
+        });
+
+        Self {
+            session: Arc::new(ActiveSession {
+                send_tx,
+                pending_control,
+                pending_streams,
+                next_id: AtomicU64::new(1),
+                next_stream: AtomicU32::new(1),
+            }),
+            peer_id,
+            holder_label: None,
         }
     }
 
@@ -720,6 +815,209 @@ impl HolderClient for RelayHolderClient {
 
         rx.await.unwrap_or(Err(Refusal::HolderStopped))
     }
+}
+
+async fn dispatch_incoming_frame(
+    read_transport: &Arc<Mutex<NoiseTransport>>,
+    read_control: &ControlWaiters,
+    read_streams: &Arc<Mutex<HashMap<u32, PendingHttpStream>>>,
+    ct: &[u8],
+) -> bool {
+    let pt = {
+        let mut guard = read_transport.lock().await;
+        guard.open(ct)
+    };
+    let Ok(pt) = pt else {
+        return false;
+    };
+    let Ok(msg) = decode_to_agent(&pt) else {
+        return false;
+    };
+
+    match msg {
+        ToAgent::Found { id, .. }
+        | ToAgent::Answered { id, .. }
+        | ToAgent::Signed { id, .. }
+        | ToAgent::Minted { id, .. }
+        | ToAgent::BrowserFilled { id, .. } => {
+            if let Some(tx) = read_control.lock().await.remove(&id) {
+                let _ = tx.send(Ok(msg));
+            }
+        }
+        ToAgent::Reset { stream, why } => {
+            if let Some(mut entry) = read_streams.lock().await.remove(&stream)
+                && let Some(tx) = entry.done.take()
+            {
+                let _ = tx.send(Err(why));
+            } else if let Some(tx) = read_control.lock().await.remove(&u64::from(stream)) {
+                let _ = tx.send(Err(why));
+            }
+        }
+        ToAgent::Response { stream, head } => {
+            let has_body = head.has_body;
+            let mut streams = read_streams.lock().await;
+            if let Some(entry) = streams.get_mut(&stream) {
+                entry.head = Some(head);
+                if !has_body
+                    && let Some(mut finished) = streams.remove(&stream)
+                    && let (Some(h), Some(tx)) = (finished.head.take(), finished.done.take())
+                {
+                    let _ = tx.send(Ok((h, finished.body)));
+                }
+            }
+        }
+        ToAgent::Data {
+            stream,
+            bytes,
+            last,
+        } => {
+            let mut streams = read_streams.lock().await;
+            if let Some(entry) = streams.get_mut(&stream) {
+                entry.body.extend_from_slice(&bytes);
+                if last
+                    && let Some(mut finished) = streams.remove(&stream)
+                    && let (Some(h), Some(tx)) = (finished.head.take(), finished.done.take())
+                {
+                    let _ = tx.send(Ok((h, finished.body)));
+                }
+            }
+        }
+        ToAgent::Stopped => {
+            fail_all_waiters(read_control, read_streams).await;
+            return false;
+        }
+        ToAgent::Hello { .. } | ToAgent::Credit { .. } => {}
+    }
+    true
+}
+
+async fn fail_all_waiters(
+    read_control: &ControlWaiters,
+    read_streams: &Arc<Mutex<HashMap<u32, PendingHttpStream>>>,
+) {
+    let mut controls = read_control.lock().await;
+    for (_, tx) in controls.drain() {
+        let _ = tx.send(Err(Refusal::HolderStopped));
+    }
+    let mut streams = read_streams.lock().await;
+    for (_, mut p) in streams.drain() {
+        if let Some(tx) = p.done.take() {
+            let _ = tx.send(Err(Refusal::HolderStopped));
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn write_len_frame<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &[u8],
+) -> Result<(), RelayClientError> {
+    if frame.len() > MAX_UNIX_FRAME_BYTES {
+        return Err(RelayClientError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "frame exceeds 128 KiB limit",
+        )));
+    }
+    let len = u32::try_from(frame.len()).map_err(|_| RelayClientError::Closed)?;
+    writer.write_all(&len.to_be_bytes()).await?;
+    writer.write_all(frame).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn read_len_frame<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Vec<u8>, RelayClientError> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_UNIX_FRAME_BYTES {
+        return Err(RelayClientError::Closed);
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+/// Resolve the relay WebSocket URL from explicit CLI override, `ORIEL_RELAY_WS`,
+/// or `state.server_url` + ticket (`ORIEL_RELAY_TICKET` / `ORIEL_ACCESS_TOKEN` / stored `v4.pkrelay`).
+pub async fn resolve_relay_ws_url(
+    state: &AgentPairingState,
+    relay_ws_override: Option<&str>,
+) -> Option<String> {
+    if let Some(url) = relay_ws_override.filter(|u| !u.trim().is_empty()) {
+        return Some(url.to_owned());
+    }
+    if let Ok(url) = std::env::var("ORIEL_RELAY_WS")
+        && !url.trim().is_empty()
+    {
+        return Some(url);
+    }
+    let srv_url = state.server_url.as_deref()?;
+    let ticket = match std::env::var("ORIEL_RELAY_TICKET").ok() {
+        Some(t) if !t.trim().is_empty() => Some(t),
+        _ => match std::env::var("ORIEL_ACCESS_TOKEN").ok() {
+            Some(tok) if !tok.trim().is_empty() => fetch_relay_ticket(srv_url, &tok).await.ok(),
+            _ => fetch_relay_ticket_from_state(state).await,
+        },
+    }?;
+    Some(format!(
+        "{}/api/v1/relay/ws?ticket={ticket}&role=agent",
+        http_to_ws_origin(srv_url)
+    ))
+}
+
+/// Connect to the highest-priority reachable paired holder (Task 2.4):
+/// 1. Local Isolated Broker (`ORIEL_BROKER_SOCKET` or `state.broker_socket`) on kernel IPC (`<1 ms`).
+/// 2. `oriel-server` relay (`Desktop` -> `Phone Fallback` -> `Headless Holder`, bounded by 5 s).
+pub async fn connect_holder_with_failover(
+    state: &AgentPairingState,
+    relay_ws_override: Option<&str>,
+) -> Result<RelayHolderClient, RelayClientError> {
+    let identity = state.identity()?;
+    let pinned_pairs: Vec<(String, PeerIdentityPublic)> = state
+        .paired_holders
+        .iter()
+        .filter_map(|h| Some((h.label.clone(), h.public_identity().ok()?)))
+        .collect();
+    if pinned_pairs.is_empty() {
+        return Err(RelayClientError::NotPaired);
+    }
+    let pinned: Vec<PeerIdentityPublic> = pinned_pairs.iter().map(|(_, p)| p.clone()).collect();
+    let label_for = |peer: &PeerIdentityPublic| -> Option<String> {
+        pinned_pairs
+            .iter()
+            .find(|(_, p)| p == peer)
+            .map(|(label, _)| label.clone())
+    };
+
+    // Priority 1: Local Isolated Broker (`oriel-broker`) over Unix domain socket.
+    #[cfg(unix)]
+    {
+        let broker_sock = std::env::var("ORIEL_BROKER_SOCKET")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| state.broker_socket.clone());
+        if let Some(sock_path) = broker_sock {
+            let path = PathBuf::from(&sock_path);
+            if path.exists()
+                && let Ok(client) = RelayHolderClient::connect_unix(&path, &identity, &pinned).await
+            {
+                let label =
+                    label_for(client.peer_identity()).or_else(|| Some("Local Broker".to_owned()));
+                return Ok(client.with_label(label));
+            }
+        }
+    }
+
+    // Priority 2-4: `oriel-server` blind relay (Desktop -> Phone Fallback -> Headless).
+    let Some(ws_url) = resolve_relay_ws_url(state, relay_ws_override).await else {
+        return Err(RelayClientError::Closed);
+    };
+    let client = RelayHolderClient::connect_ws(&ws_url, &identity, &pinned).await?;
+    let label = label_for(client.peer_identity());
+    Ok(client.with_label(label))
 }
 
 #[cfg(test)]
